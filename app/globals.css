@@ -287,10 +287,9 @@ input {
   border-radius: 8px;
 }
 
-/* Campos do Cronograma (data da prova e lista de provas). Sem o "appearance: none" e as larguras, no iPhone o campo de data
+/* Campo de data do Cronograma. Sem o "appearance: none" e as larguras, no iPhone o campo de data
    passa do tamanho do cartão; o min-height evita que ele fique com altura zero quando está vazio. As cores ficam no próprio campo. */
-.cron-date,
-.cron-select {
+.cron-date {
   display: block;
   width: 100%;
   max-width: 100%;
@@ -309,10 +308,6 @@ input {
 }
 .cron-date::-webkit-date-and-time-value {
   text-align: left;
-}
-.cron-select {
-  padding-right: 40px;
-  text-overflow: ellipsis;
 }
 /* Aviso dentro do campo de data vazio: só no iOS (Safari), onde o campo sem valor fica em branco. */
 .cron-date-hint {
