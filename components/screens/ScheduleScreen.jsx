@@ -6,17 +6,20 @@ import { useT } from "@/components/theme/ThemeProvider";
 import { PrimaryButton, ScreenHeader, Toggle } from "@/components/ui/Primitives";
 import { ReorderList } from "@/components/ui/ReorderList";
 import { fetchFlashcardMeta } from "@/lib/data/flashcards";
-import { deriveFilterOptions } from "@/lib/data/questions";
-import { getFullStats } from "@/lib/data/stats";
-import { todayStr } from "@/lib/util";
+import { deriveFilterOptions, fetchAttemptSets, fetchOptionsWithAnswerKey, optionsAreAnnulled } from "@/lib/data/questions";
+import { isAnnulled, shuffle, todayStr } from "@/lib/util";
 import {
   DEFAULT_DAYS_PER_WEEK,
   DEFAULT_KNOWLEDGE,
   MIN_DAYS_PER_THEME,
+  TEST_MIN_PER_QUESTION,
+  TEST_RECOMMENDED,
+  TEST_SIZES,
   WEEKDAYS,
   addDaysStr,
   addMonths,
   autoDays,
+  breadthBonus,
   buildPlan,
   clearSchedule,
   diffDays,
@@ -26,15 +29,19 @@ import {
   knowledgeLabel,
   listStudyDays,
   loadSchedule,
+  loadScheduleDraft,
   lockedReserve,
   monthGrid,
   monthLabel,
   monthOf,
+  pickByCoverage,
   planDayMap,
   reconcileOrder,
   recommendOrder,
   saveSchedule,
-  suggestKnowledge,
+  saveScheduleDraft,
+  termsOf,
+  testAllocation,
   themeReviewDays,
   weekdaysForCount,
 } from "@/lib/schedule";
@@ -42,7 +49,8 @@ import {
 // Cronograma anual (protótipo, só para a conta administradora; ver ADMIN_DASHBOARD_EMAILS em lib/access.js).
 // Cinco passos: 1) conhecimento prévio de cada tema, 2) configurações (prova, data da prova, dias por semana e reserva de revisão), 3) ordem dos
 // temas (sugerida, e a pessoa arrasta para mudar), 4) duração de cada tema (proporcional ao conteúdo e ao conhecimento,
-// com ajuste manual) e 5) o cronograma pronto. Por enquanto o resultado fica guardado só neste aparelho (lib/schedule.js).
+// com ajuste manual) e 5) o cronograma pronto. No passo 1 a pessoa pode fazer uma prova teste (rodada pelo EstudaApp como uma sessão
+// em Modo Prova); o acerto de cada tema vira o conhecimento dele, e ao voltar o que ela já tinha preenchido vem do rascunho. Por enquanto o resultado fica guardado só neste aparelho (lib/schedule.js).
 const STEPS = ["Conhecimento", "Configurações", "Ordem", "Duração", "Cronograma"];
 const ROW_HEIGHT = 60;
 
@@ -56,14 +64,31 @@ const weekdaysText = (weekdays) => {
   return sorted.map((d) => d.short.toLowerCase()).join(", ");
 };
 
-export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
+// Resultado da prova teste que o EstudaApp devolve ({ byTheme, size }): o conhecimento de cada tema (o acerto, de 5 em 5; temas
+// sem nenhuma resposta ficam como estavam) e o resumo para mostrar na tela.
+function summarizeTest(result) {
+  const rows = Object.values(result.byTheme || {}).sort((a, b) => (a.pct ?? 101) - (b.pct ?? 101) || a.tema.localeCompare(b.tema));
+  const right = rows.reduce((sum, r) => sum + r.right, 0);
+  const total = rows.reduce((sum, r) => sum + r.total, 0);
+  return {
+    knowledge: Object.fromEntries(rows.filter((r) => r.pct !== null).map((r) => [r.tema, r.pct])),
+    rows,
+    right,
+    total,
+    pct: total ? Math.round((right / total) * 100) : 0,
+  };
+}
+
+export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStartTest, loadTexts, testResult, onTestResultUsed }) {
   const t = useT();
   const dark = t.name === "dark";
   const [today] = useState(() => todayStr());
-  const [saved] = useState(() => loadSchedule(userId));
+  // Voltando da prova teste (concluída ou abandonada), o que a pessoa já tinha preenchido vem do rascunho; senão, do cronograma guardado.
+  const [saved] = useState(() => loadScheduleDraft(userId) || loadSchedule(userId));
+  const [fromTest] = useState(() => (testResult ? summarizeTest(testResult) : null));
 
   const [step, setStep] = useState(saved?.done ? 4 : 0);
-  const [knowledge, setKnowledge] = useState(saved?.knowledge || {});
+  const [knowledge, setKnowledge] = useState(() => ({ ...(saved?.knowledge || {}), ...(fromTest?.knowledge || {}) }));
   const [examDate, setExamDate] = useState(isDateStr(saved?.examDate) ? saved.examDate : "");
   // Quantos dias por semana (1 a 7); o app escolhe quais (weekdaysForCount). Planos guardados antes dessa opção mantêm os dias que tinham.
   const [weekdays, setWeekdays] = useState(Array.isArray(saved?.weekdays) && saved.weekdays.length ? saved.weekdays : weekdaysForCount(DEFAULT_DAYS_PER_WEEK));
@@ -71,12 +96,22 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
   const [reviewLock, setReviewLock] = useState(saved?.reviewLock !== false); // reserva travada de 10% para a revisão geral
   const [exam, setExam] = useState(typeof saved?.exam === "string" ? saved.exam : ""); // instituição da prova; "" = outras
   const [customOrder, setCustomOrder] = useState(Array.isArray(saved?.order) ? saved.order : null); // null = a ordem sugerida
-  const [daysEdit, setDaysEdit] = useState(saved?.daysEdit || null); // null = distribuição automática
-  const [startDate, setStartDate] = useState(isDateStr(saved?.startDate) ? saved.startDate : today);
+  const [daysEdit, setDaysEdit] = useState(fromTest ? null : saved?.daysEdit || null); // null = distribuição automática
+  // Um rascunho (cronograma ainda não gerado) começa hoje; um cronograma pronto mantém o dia em que foi gerado.
+  const [startDate, setStartDate] = useState(saved?.done && isDateStr(saved?.startDate) ? saved.startDate : today);
   const [flashCounts, setFlashCounts] = useState(null); // null = ainda carregando
-  const [suggestMsg, setSuggestMsg] = useState("");
-  const [suggesting, setSuggesting] = useState(false);
+  // Prova teste: tamanho escolhido, se está montando, mensagem de erro e o resultado da última prova (ao voltar dela).
+  const [testSize, setTestSize] = useState(TEST_RECOMMENDED);
+  const [building, setBuilding] = useState(false);
+  const [testMsg, setTestMsg] = useState("");
+  const [testSummary] = useState(fromTest);
   const [savedOk, setSavedOk] = useState(null);
+
+  // O resultado da prova teste vale uma vez só: depois de aplicado nas barras, o EstudaApp pode esquecê-lo.
+  useEffect(() => {
+    if (testResult) onTestResultUsed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Conteúdo de cada tema: questões (já na memória) e flashcards (só id e tema, bem leve).
   useEffect(() => {
@@ -177,43 +212,93 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     setDaysEdit({ ...days, [name]: (days[name] || 0) + delta });
   };
 
-  const suggest = async () => {
-    setSuggesting(true);
-    setSuggestMsg("");
+  // Tudo o que o cronograma guarda (o plano pronto e o rascunho da prova teste usam o mesmo formato).
+  const snapshot = (done) => ({
+    version: 1,
+    done,
+    knowledge: kn,
+    examDate,
+    weekdays,
+    daysPerWeek,
+    reviewLock,
+    exam: activeExam,
+    order: customOrder, // null = a sugerida
+    daysEdit: daysEdit ? days : null,
+    startDate,
+    savedAt: new Date().toISOString(),
+  });
+
+  // Monta e abre a prova teste: quantas questões de cada tema (na proporção do banco e da prova escolhida), e dentro de cada
+  // tema as questões que cobrem mais assuntos (pickByCoverage). Anuladas ficam de fora; as já respondidas só entram se faltar.
+  const startTest = async () => {
+    if (building) return;
+    setBuilding(true);
+    setTestMsg("");
     try {
-      const byId = Object.fromEntries(allQuestions.map((q) => [q.id, q]));
-      const stats = await getFullStats(supabase, userId, byId, () => fetchFlashcardMeta(supabase));
-      const found = suggestKnowledge(stats.temaQuestionStats);
-      const names = Object.keys(found).filter((n) => themes.includes(n));
-      if (!names.length) {
-        setSuggestMsg("Ainda não há respostas suficientes: é preciso ter respondido ao menos 5 questões diferentes de um tema.");
-      } else {
-        setKnowledge((k) => ({ ...k, ...Object.fromEntries(names.map((n) => [n, found[n]])) }));
-        setDaysEdit(null);
-        setSuggestMsg(`${plural(names.length, "tema preenchido", "temas preenchidos")} com o seu percentual de acerto. Os outros ficaram como estavam; ajuste à vontade.`);
+      const byTheme = {};
+      for (const q of allQuestions) if (q.tema) (byTheme[q.tema] ||= []).push(q.id);
+      const bankCounts = Object.fromEntries(themes.map((n) => [n, byTheme[n]?.length || 0]));
+      const counts = testAllocation(themes, bankCounts, examCounts, testSize);
+      const wanted = themes.filter((n) => counts[n] > 0);
+      if (!wanted.length) throw new Error("Não há questões suficientes para montar a prova teste.");
+      const texts = await loadTexts(wanted.flatMap((n) => byTheme[n]));
+      let seen = new Set();
+      try {
+        seen = (await fetchAttemptSets(supabase, userId)).answered;
+      } catch {
+        // sem o histórico, todas contam como inéditas
       }
-    } catch {
-      setSuggestMsg("Não foi possível ler o seu desempenho agora. Tente de novo.");
+      // Cada tema: candidatas (sem as anuladas pelo comentário) com os termos que elas cobrem.
+      const candsOf = {};
+      for (const n of wanted) {
+        candsOf[n] = byTheme[n]
+          .filter((id) => !isAnnulled(texts[id]?.comentario))
+          .map((id) => {
+            const x = texts[id] || {};
+            return { id, terms: termsOf(x.enunciado, x.comentario, String(x.comentario_completo || "").slice(0, 1500)), bonus: breadthBonus(x.enunciado), seen: seen.has(id) };
+          });
+      }
+      // Anuladas pelas alternativas (todas corretas) só aparecem na chave de respostas: confere as escolhidas e, se alguma cair,
+      // pede mais algumas do mesmo tema (a escolha é determinística, então a lista só cresce).
+      const SPARE = 3;
+      const annulledByKey = new Set();
+      const checked = new Set();
+      const want = Object.fromEntries(wanted.map((n) => [n, counts[n] + SPARE]));
+      const chosenBy = {};
+      for (let round = 0; round < 4; round++) {
+        const lists = Object.fromEntries(wanted.map((n) => [n, pickByCoverage(candsOf[n], want[n])]));
+        const fresh = wanted.flatMap((n) => lists[n]).filter((id) => !checked.has(id));
+        if (fresh.length) {
+          const keys = await fetchOptionsWithAnswerKey(supabase, fresh);
+          for (const id of fresh) {
+            checked.add(id);
+            if (optionsAreAnnulled(keys[id])) annulledByKey.add(id);
+          }
+        }
+        let short = false;
+        for (const n of wanted) {
+          const good = lists[n].filter((id) => !annulledByKey.has(id));
+          chosenBy[n] = good.slice(0, counts[n]);
+          if (good.length < counts[n] && lists[n].length < candsOf[n].length) {
+            want[n] = lists[n].length + (counts[n] - good.length) + SPARE;
+            short = true;
+          }
+        }
+        if (!short) break;
+      }
+      const chosen = wanted.flatMap((n) => chosenBy[n]);
+      if (chosen.length < 10) throw new Error("Não há questões suficientes para montar a prova teste.");
+      saveScheduleDraft(userId, snapshot(false));
+      await onStartTest(shuffle(chosen));
+    } catch (e) {
+      setTestMsg(e?.message || "Não foi possível montar a prova teste. Tente de novo.");
     } finally {
-      setSuggesting(false);
+      setBuilding(false);
     }
   };
 
   const finish = () => {
-    const ok = saveSchedule(userId, {
-      version: 1,
-      done: true,
-      knowledge: kn,
-      examDate,
-      weekdays,
-      daysPerWeek,
-      reviewLock,
-      exam: activeExam,
-      order: customOrder, // null = a sugerida
-      daysEdit: daysEdit ? days : null,
-      startDate,
-      savedAt: new Date().toISOString(),
-    });
+    const ok = saveSchedule(userId, snapshot(true));
     setSavedOk(ok);
     setStep(4);
   };
@@ -230,7 +315,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     setDaysEdit(null);
     setStartDate(today);
     setSavedOk(null);
-    setSuggestMsg("");
+    setTestMsg("");
     setStep(0);
   };
 
@@ -249,14 +334,102 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     <>
       <h2 style={h2}>O quanto você já sabe de cada tema?</h2>
       <p style={sub}>
-        Mova a barra de cada tema. Quanto menos você sabe, mais tempo o tema recebe no cronograma. Não precisa ser exato: dá para ajustar depois.
+        Faça uma prova teste ou mova a barra de cada tema. Quanto menos você sabe de um tema, mais dias ele recebe: quem não sabe nada estuda 100% dos dias dele, e quem domina ainda estuda 50%.
       </p>
-      <div style={{ ...card, marginBottom: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-        <PrimaryButton full variant="ghost" onClick={suggest} disabled={suggesting || !themes.length}>
-          <Sparkles size={16} style={{ marginRight: 8, flexShrink: 0 }} />
-          {suggesting ? "Lendo o seu desempenho…" : "Sugerir pelo meu desempenho"}
-        </PrimaryButton>
-        {suggestMsg && <div style={{ fontSize: 12.5, color: t.textMuted, lineHeight: 1.45 }}>{suggestMsg}</div>}
+
+      {testSummary && (
+        <div style={{ ...card, marginBottom: 14, borderColor: t.primary }}>
+          <div style={{ fontSize: 15, fontWeight: 800, color: t.text }}>Prova teste concluída</div>
+          <div style={{ fontSize: 13.5, color: t.textMuted, marginTop: 4, lineHeight: 1.5 }}>
+            Você acertou <b style={{ color: t.text }}>{testSummary.right} de {testSummary.total}</b> ({testSummary.pct}%). As barras abaixo foram preenchidas com o seu acerto em cada tema; ajuste à vontade.
+          </div>
+          <details style={{ marginTop: 8 }}>
+            <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 700, color: t.primary }}>Ver o acerto por tema</summary>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 8 }}>
+              {testSummary.rows.map((r) => (
+                <div key={r.tema} style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 13, color: t.text }}>
+                  <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{r.tema}</span>
+                  <span style={{ whiteSpace: "nowrap", color: t.textMuted }}>
+                    {r.right}/{r.total} · {r.pct === null ? "sem respostas" : `${r.pct}%`}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </details>
+        </div>
+      )}
+
+      <div style={{ ...card, marginBottom: 14 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 15, fontWeight: 800, color: t.text }}>
+          <Sparkles size={17} color={t.primary} style={{ flexShrink: 0 }} />
+          Prova teste
+        </div>
+        <p style={{ fontSize: 13.5, color: t.textMuted, lineHeight: 1.5, margin: "6px 0 12px" }}>
+          Questões de vários temas, mais dos temas com mais questões no banco, e dentro de cada tema as que cobrem mais assuntos. As respostas só aparecem no fim.
+        </p>
+        <div role="radiogroup" aria-label="Quantas questões na prova teste" style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 8, marginTop: 16 }}>
+          {TEST_SIZES.map((n) => {
+            const on = testSize === n;
+            const rec = n === TEST_RECOMMENDED;
+            return (
+              <button
+                key={n}
+                type="button"
+                role="radio"
+                aria-checked={on}
+                aria-label={`${n} questões${rec ? ", recomendado" : ""}`}
+                onClick={() => setTestSize(n)}
+                disabled={building}
+                style={{
+                  position: "relative",
+                  padding: "10px 0 8px",
+                  borderRadius: 12,
+                  fontFamily: "inherit",
+                  cursor: "pointer",
+                  border: `1.5px solid ${on ? t.primary : rec ? t.primary : t.border}`,
+                  background: on ? t.primarySoft : t.surfaceAlt,
+                  color: on ? t.primary : t.textMuted,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 2,
+                }}
+              >
+                {rec && (
+                  <span
+                    style={{
+                      position: "absolute",
+                      top: -10,
+                      left: "50%",
+                      transform: "translateX(-50%)",
+                      whiteSpace: "nowrap",
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      padding: "2px 8px",
+                      borderRadius: 999,
+                      background: t.primary,
+                      color: "#fff",
+                    }}
+                  >
+                    Recomendado
+                  </span>
+                )}
+                <span style={{ fontSize: 18, fontWeight: 800, color: on ? t.primary : t.text }}>{n}</span>
+                <span style={{ fontSize: 10.5, fontWeight: 700, color: t.textMuted }}>questões</span>
+              </button>
+            );
+          })}
+        </div>
+        <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 8, lineHeight: 1.45 }}>
+          {testSize === TEST_RECOMMENDED ? "Com 120 questões a prova cobre mais assuntos de cada tema e mede melhor o que você sabe. " : ""}
+          Leva cerca de {Math.floor((testSize * TEST_MIN_PER_QUESTION) / 60)} h{(testSize * TEST_MIN_PER_QUESTION) % 60 ? ` ${(testSize * TEST_MIN_PER_QUESTION) % 60} min` : ""} (uns {TEST_MIN_PER_QUESTION} minutos por questão). Você pode sair no meio, mas aí a prova é descartada.
+        </div>
+        <div style={{ marginTop: 12 }}>
+          <PrimaryButton full onClick={startTest} disabled={building || !themes.length}>
+            {building ? "Montando a prova…" : `Fazer a prova teste (${testSize} questões)`}
+          </PrimaryButton>
+        </div>
+        {testMsg && <div role="alert" style={{ fontSize: 12.5, color: t.red, marginTop: 8, lineHeight: 1.45 }}>{testMsg}</div>}
       </div>
       {!themes.length && <div style={{ ...card, color: t.textMuted, fontSize: 13.5 }}>Carregando os temas…</div>}
       <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -483,7 +656,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     <>
       <h2 style={h2}>Quanto tempo para cada tema?</h2>
       <p style={sub}>
-        {activeExam ? `Dividimos os dias de estudo pelo que ${activeExam} cobra em cada tema (${plural(examTotal, "questão", "questões")} no banco), junto com o tamanho do conteúdo e o que você disse saber.` : "Dividimos os dias de estudo em proporção ao conteúdo de cada tema (questões e flashcards) e ao que você disse saber."} Dentro de cada tema, 5% do tempo é para revisar e consolidar o próprio tema. Com − e + você passa dias de um tema para outro.
+        {activeExam ? `Dividimos os dias de estudo pelo que ${activeExam} cobra em cada tema (${plural(examTotal, "questão", "questões")} no banco), junto com o tamanho do conteúdo e o que você disse saber.` : "Dividimos os dias de estudo em proporção ao conteúdo de cada tema (questões e flashcards) e ao que você disse saber."} Quanto mais você sabe de um tema, menos dias ele recebe (de 100% a 50% dos dias dele), e o que sobra vira dias extras no fim. Dentro de cada tema, 5% do tempo é para revisar e consolidar o próprio tema. Com − e + você passa dias de um tema para outro.
       </p>
       <div style={{ ...card, marginBottom: 12 }}>
         <div style={{ display: "flex", height: 14, borderRadius: 999, overflow: "hidden", background: t.surfaceAlt }} aria-hidden="true">
@@ -502,7 +675,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
           {reviewLock
             ? `${plural(locked, "dia", "dias")} travado${locked === 1 ? "" : "s"} (10%) para a revisão geral e servem de dias extras caso o estudo atrase.`
             : "Sem reserva de revisão geral: todos os dias vão para os temas."}
-          {free > 0 ? ` Mais ${plural(free, "dia livre", "dias livres")}, tirado${free === 1 ? "" : "s"} dos temas, ${free === 1 ? "vai" : "vão"} para lá também, a menos que você os dê a outro tema com o +.` : ""}
+          {free > 0 ? ` Mais ${plural(free, "dia livre", "dias livres")} (do que você já sabe ou do que tirou de um tema) ${free === 1 ? "vai" : "vão"} para lá também, a menos que você ${free === 1 ? "o" : "os"} dê a outro tema com o +.` : ""}
         </div>
         <div style={{ borderTop: `1px solid ${t.border}`, marginTop: 10 }}>{renderReviewToggle()}</div>
         {daysEdit && (
@@ -646,7 +819,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
                     ) : (
                       <div style={{ fontSize: 12.5, color: t.text, marginTop: 6, lineHeight: 1.45 }}>
                         {reviewLock
-                          ? "Revisão geral e dias extras (10% do tempo): se o estudo atrasar, use estes dias para recuperar. O que sobrar, use para revisar os temas em que mais errou e fazer sessões com todos os temas."
+                          ? "Revisão geral e dias extras: se o estudo atrasar, use estes dias para recuperar. O que sobrar, use para revisar os temas em que mais errou e fazer sessões com todos os temas."
                           : "Dias livres (você tirou de alguns temas): use para recuperar dias perdidos ou revisar os temas em que mais errou."}
                       </div>
                     )}

@@ -19,6 +19,7 @@ import { ChallengesScreen } from "@/components/screens/ChallengesScreen";
 import { RankingScreen } from "@/components/screens/RankingScreen";
 import { StatsScreen } from "@/components/screens/StatsScreen";
 import { ScheduleScreen } from "@/components/screens/ScheduleScreen";
+import { testResultByTheme } from "@/lib/schedule";
 import { PaywallScreen } from "@/components/screens/PaywallScreen";
 import { AdminStatsScreen } from "@/components/screens/AdminStatsScreen";
 import { CouponOffer } from "@/components/screens/CouponOffer";
@@ -186,6 +187,10 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
   const [sessionQuestionsById, setSessionQuestionsById] = useState({});
   const [sessionOptionsByQuestion, setSessionOptionsByQuestion] = useState({});
   const [savedSession, setSavedSession] = useState(null);
+  // Prova teste do Cronograma: ids das questões enquanto ela está em andamento (null = não há prova teste) e, ao terminar, o
+  // resultado por tema, que o Cronograma lê ao reabrir. Ela roda como uma sessão em Modo Prova, sem ficar em "Sessões antigas".
+  const [scheduleTest, setScheduleTest] = useState(null);
+  const [scheduleTestResult, setScheduleTestResult] = useState(null);
   // Sessões antigas (últimas 10, guardadas no banco) e o registro da sessão em andamento.
   const [pastSessions, setPastSessions] = useState([]);
   const sessionRecordRef = useRef(null);
@@ -195,6 +200,13 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
   // a temporária aberta pelo painel (uma questão só, sem histórico e sem "Continuar sessão").
   const [adminTab, setAdminTab] = useState("usuarios");
   const [tempSession, setTempSession] = useState(false);
+  // Opções de exibição da sessão aberta: a da questão avulsa do painel não esconde nada; a prova teste vira Modo Prova (a
+  // resposta só aparece no fim) e esconde o tema de cada questão, para não dar dica.
+  const sessionFilters = tempSession
+    ? { ...filters, modoProva: false, cronometro: false }
+    : scheduleTest
+      ? { ...filters, modoProva: true, cronometro: false, esconderTemas: true }
+      : filters;
 
   const [flashSession, setFlashSession] = useState(null);
 
@@ -252,6 +264,15 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
       setAllQuestions((prev) => prev.map((q) => (got[q.id] ? { ...q, ...got[q.id] } : q)));
     },
     [supabase]
+  );
+
+  // Textos (enunciado e comentários) das questões `ids`, do mesmo cache que as sessões usam; o Cronograma lê para montar a prova teste.
+  const loadQuestionTexts = useCallback(
+    async (ids) => {
+      await hydrateTexts(ids);
+      return textsRef.current;
+    },
+    [hydrateTexts]
   );
 
   // Se o carregamento inicial falhar de vez, recarrega a página sozinho uma
@@ -660,12 +681,19 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     }
     const sorted = shuffle(applyQuestionFilters(allQuestions, filters, favorites, answeredNow, wrongNow));
     const filtered = Number.isInteger(filters.quantidade) ? sorted.slice(0, filters.quantidade) : sorted;
+    await beginSession(filtered, filters, true);
+  };
+
+  // Abre uma sessão com as questões `filtered` (linhas leves de allQuestions, já na ordem) e as opções `f` (mostrarAntigas,
+  // cronometro, minutos). record = guardar a sessão em "Sessões antigas" (a prova teste do Cronograma não guarda).
+  const beginSession = async (filtered, f, record) => {
+    sessionLoadRef.current = null;
     const ids = filtered.map((q) => q.id);
     const run = {
       base: Object.fromEntries(filtered.map((q) => [q.id, q])),
       loaded: new Set(),
       pending: new Map(),
-      mostrarAntigas: !!filters.mostrarAntigas,
+      mostrarAntigas: !!f.mostrarAntigas,
     };
 
     // Etapa 1: só as primeiras questões ficam prontas antes de abrir (textos e alternativas; com "mostrar respostas
@@ -681,18 +709,34 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
       answers: first.answers,
       prefilled: first.prefilled,
       struck: {},
-      startedAt: filters.cronometro ? nowMs() : null,
-      durationMs: filters.cronometro ? filters.minutos * 60 * 1000 : null,
+      startedAt: f.cronometro ? nowMs() : null,
+      durationMs: f.cronometro ? f.minutos * 60 * 1000 : null,
     };
     sessionLoadRef.current = run;
     setSessionQuestionsById(Object.fromEntries(first.questions.map((q) => [q.id, q])));
     setSessionOptionsByQuestion(first.options);
     setSession(newSession);
-    startSessionRecord(ids, newSession);
+    if (record) startSessionRecord(ids, newSession);
+    else sessionRecordRef.current = null;
     setScreen("questions-session");
 
     // Etapa 2: o resto chega atrás, em lotes (e a tela pede na hora a questão em que a pessoa estiver, se ela chegar antes).
     if (ids.length > SESSION_FIRST_BATCH) loadRestOfSession(run, ids.slice(SESSION_FIRST_BATCH));
+  };
+
+  // Começa a prova teste do Cronograma com as questões `ids` (já escolhidas e embaralhadas pela tela do Cronograma).
+  const startScheduleTest = async (ids) => {
+    const byId = Object.fromEntries(allQuestions.map((q) => [q.id, q]));
+    const rows = ids.map((id) => byId[id]).filter(Boolean);
+    if (!rows.length) throw new Error("Não foi possível montar a prova teste.");
+    setScheduleTest({ ids: rows.map((q) => q.id) });
+    setScheduleTestResult(null);
+    try {
+      await beginSession(rows, { mostrarAntigas: false, cronometro: false }, false);
+    } catch (e) {
+      setScheduleTest(null);
+      throw e;
+    }
   };
 
   // Cria o registro da sessão no histórico (as 10 últimas ficam guardadas). Se não
@@ -813,6 +857,14 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
       leaveTempSession();
       return;
     }
+    if (scheduleTest) {
+      // Sair no meio da prova teste descarta a prova e volta para o Cronograma.
+      sessionLoadRef.current = null;
+      setSession(null);
+      setScheduleTest(null);
+      setScreen("schedule");
+      return;
+    }
     persistSession(session);
     setSavedSession({
       session,
@@ -836,13 +888,18 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
       leaveTempSession();
       return;
     }
-    if (filters.modoProva) {
+    if (sessionFilters.modoProva) {
       // A revisão mostra todas as questões: espera as que ainda estão chegando. Se alguma não chegar, só ela fica fora.
       await loadSessionIds(session.ids).catch(() => {});
       const withKey = await fetchOptionsWithAnswerKey(supabase, session.ids);
       setSessionOptionsByQuestion(withKey);
     }
     sessionLoadRef.current = null;
+    if (scheduleTest) {
+      // Prova teste: guarda o resultado por tema para o Cronograma preencher o conhecimento ao reabrir.
+      const temaOf = Object.fromEntries(allQuestions.map((q) => [q.id, q.tema]));
+      setScheduleTestResult({ byTheme: testResultByTheme(scheduleTest.ids, temaOf, session.answers), size: scheduleTest.ids.length });
+    }
     // Sessão concluída não fica em "Sessões antigas": o registro é apagado ao finalizar.
     const finishedId = sessionRecordRef.current;
     sessionRecordRef.current = null;
@@ -1118,7 +1175,18 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
         />
       )}
 
-      {screen === "schedule" && isAdminUser && <ScheduleScreen supabase={supabase} userId={userId} allQuestions={allQuestions} onBack={() => setScreen("home")} />}
+      {screen === "schedule" && isAdminUser && (
+        <ScheduleScreen
+          supabase={supabase}
+          userId={userId}
+          allQuestions={allQuestions}
+          onBack={() => setScreen("home")}
+          onStartTest={startScheduleTest}
+          loadTexts={loadQuestionTexts}
+          testResult={scheduleTestResult}
+          onTestResultUsed={() => setScheduleTestResult(null)}
+        />
+      )}
 
       {screen === "account" && (
         <AccountScreen
@@ -1195,7 +1263,7 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
           setSession={setSession}
           questionsById={sessionQuestionsById}
           optionsByQuestion={sessionOptionsByQuestion}
-          filters={tempSession ? { ...filters, modoProva: false, cronometro: false } : filters}
+          filters={sessionFilters}
           favorites={favorites}
           onToggleFav={toggleFav}
           onAnswer={answerQuestion}
@@ -1210,10 +1278,16 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
           session={session}
           questionsById={sessionQuestionsById}
           optionsByQuestion={sessionOptionsByQuestion}
-          filters={filters}
+          filters={sessionFilters}
+          backLabel={scheduleTest ? "Voltar ao cronograma" : undefined}
           onNavigate={(s) => {
             setSession(null);
-            setScreen(s);
+            if (scheduleTest) {
+              setScheduleTest(null);
+              setScreen("schedule");
+            } else {
+              setScreen(s);
+            }
           }}
         />
       )}

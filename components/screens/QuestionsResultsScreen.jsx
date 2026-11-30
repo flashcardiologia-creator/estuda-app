@@ -7,7 +7,7 @@ import { Tag, PrimaryButton } from "@/components/ui/Primitives";
 import { ZoomableImage } from "@/components/ui/ImageZoom";
 import { isAnnulled } from "@/lib/util";
 
-export function QuestionsResultsScreen({ session, questionsById, optionsByQuestion, filters, onNavigate }) {
+export function QuestionsResultsScreen({ session, questionsById, optionsByQuestion, filters, onNavigate, backLabel = "Voltar ao início" }) {
   const t = useT();
   const [expanded, setExpanded] = useState({});
   const total = session.ids.length;
@@ -130,7 +130,7 @@ export function QuestionsResultsScreen({ session, questionsById, optionsByQuesti
         )}
 
         <div style={{ marginTop: 26 }}>
-          <PrimaryButton full onClick={() => onNavigate("home")}>Voltar ao início</PrimaryButton>
+          <PrimaryButton full onClick={() => onNavigate("home")}>{backLabel}</PrimaryButton>
         </div>
       </div>
     </div>
