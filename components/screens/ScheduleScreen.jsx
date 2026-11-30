@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, Sparkles, TriangleAlert } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, Sparkles, TriangleAlert, X } from "lucide-react";
 import { useT } from "@/components/theme/ThemeProvider";
 import { PrimaryButton, ScreenHeader, Toggle } from "@/components/ui/Primitives";
 import { ReorderList } from "@/components/ui/ReorderList";
@@ -161,7 +161,8 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     const present = new Set(allQuestions.map((q) => q.instituicao).filter(Boolean));
     return deriveFilterOptions(allQuestions).instituicoes.filter((i) => present.has(i));
   }, [allQuestions]);
-  const activeExams = useMemo(() => examOptions.filter((e) => exams.includes(e)), [examOptions, exams]);
+  const activeExams = useMemo(() => [...new Set(exams)].filter((e) => examOptions.includes(e)), [examOptions, exams]); // na ordem em que a pessoa escolheu
+  const freeExams = useMemo(() => examOptions.filter((e) => !activeExams.includes(e)), [examOptions, activeExams]); // ainda não escolhidas
   // Com mais de uma prova, a incidência de cada tema é a soma das questões de todas elas.
   const examCounts = useMemo(() => {
     if (!activeExams.length) return null;
@@ -211,8 +212,17 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     setWeekdays((cur) => (cur.includes(value) ? cur.filter((d) => d !== value) : cur.length < daysPerWeek ? [...cur, value] : cur));
     setDaysEdit(null);
   };
-  const toggleExam = (value) => {
-    setExams((cur) => (cur.includes(value) ? cur.filter((e) => e !== value) : [...cur, value]));
+  const addExam = (value) => {
+    if (!value) return;
+    setExams((cur) => (cur.includes(value) ? cur : [...cur, value]));
+    setDaysEdit(null);
+  };
+  const swapExam = (from, to) => {
+    setExams((cur) => (cur.includes(to) ? cur : cur.map((e) => (e === from ? to : e))));
+    setDaysEdit(null);
+  };
+  const removeExam = (value) => {
+    setExams((cur) => cur.filter((e) => e !== value));
     setDaysEdit(null);
   };
   const toggleReviewLock = (on) => {
@@ -401,7 +411,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
                   borderRadius: 12,
                   fontFamily: "inherit",
                   cursor: "pointer",
-                  border: `1.5px solid ${on ? t.primary : rec ? t.primary : t.border}`,
+                  border: `1.5px solid ${on ? t.primary : t.border}`,
                   background: on ? t.primarySoft : t.surfaceAlt,
                   color: on ? t.primary : t.textMuted,
                   display: "flex",
@@ -502,37 +512,31 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
         <div id="cron-prova-qual" style={fieldLabel}>
           QUAL PROVA VOCÊ VAI PRESTAR?
         </div>
-        <div role="group" aria-labelledby="cron-prova-qual" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          {examOptions.map((i) => {
-            const on = activeExams.includes(i);
-            return (
+        {/* Uma lista por prova (como no cadastro): escolhida a primeira, aparece outra para adicionar mais uma; sem nenhuma, vale "Outras". */}
+        <div role="group" aria-labelledby="cron-prova-qual" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {activeExams.map((e, i) => (
+            <div key={e} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <ExamSelect label={`Prova ${i + 1}`} value={e} options={[e, ...freeExams]} onChange={(to) => swapExam(e, to)} />
               <button
-                key={i}
                 type="button"
-                aria-pressed={on}
-                onClick={() => toggleExam(i)}
-                style={{
-                  minHeight: 44,
-                  padding: "8px 14px",
-                  borderRadius: 12,
-                  fontSize: 16,
-                  fontWeight: 700,
-                  fontFamily: "inherit",
-                  cursor: "pointer",
-                  border: `1.5px solid ${on ? t.primary : t.border}`,
-                  background: on ? t.primarySoft : t.surfaceAlt,
-                  color: on ? t.primary : t.textMuted,
-                }}
+                aria-label={`Tirar ${e}`}
+                onClick={() => removeExam(e)}
+                style={{ flexShrink: 0, width: 44, height: 48, display: "flex", alignItems: "center", justifyContent: "center", borderRadius: 12, border: `1px solid ${t.border}`, background: t.surfaceAlt, color: t.textMuted, cursor: "pointer" }}
               >
-                {i}
+                <X size={18} />
               </button>
-            );
-          })}
+            </div>
+          ))}
+          {activeExams.length === 0 ? (
+            <ExamSelect label="Prova" value="" placeholder="Outras" plain options={freeExams} onChange={addExam} />
+          ) : (
+            freeExams.length > 0 && <ExamSelect label="Adicionar outra prova" value="" placeholder="Adicionar outra prova" options={freeExams} onChange={addExam} />
+          )}
         </div>
         <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 10, lineHeight: 1.45 }}>
           {activeExams.length
             ? `Vamos usar as ${plural(examTotal, "questão", "questões")} de ${examLabel} que estão no banco para dar mais tempo aos temas que mais caem ${manyExams ? "nessas provas" : "nessa prova"}. Temas sem questões ${manyExams ? "nelas" : "nela"} ainda recebem um tempo mínimo.${examTotal < 30 ? " Como são poucas questões, a estatística pesa menos." : ""}`
-            : "Toque em uma ou mais provas. Sem nenhuma, o tempo de cada tema vem só do tamanho do conteúdo (questões e flashcards)."}
+            : "Em \"Outras\", o tempo de cada tema vem só do tamanho do conteúdo (questões e flashcards)."}
         </div>
       </div>
 
@@ -989,6 +993,47 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// Lista de provas no mesmo estilo das listas do cadastro (abre o seletor do aparelho). Com value "", mostra o texto de `placeholder`
+// e, ao escolher uma prova, chama onChange; com uma prova escolhida, troca por outra da lista.
+function ExamSelect({ label, value, placeholder, plain, options, onChange }) {
+  const t = useT();
+  return (
+    <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
+      <select
+        aria-label={label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        style={{
+          display: "block",
+          width: "100%",
+          minHeight: 48,
+          padding: "12px 40px 12px 14px",
+          borderRadius: 12,
+          border: `1px solid ${t.border}`,
+          background: t.surfaceAlt,
+          color: value || plain ? t.text : t.textMuted,
+          colorScheme: t.name === "dark" ? "dark" : "light",
+          fontSize: 16,
+          fontFamily: "inherit",
+          boxSizing: "border-box",
+          appearance: "none",
+          WebkitAppearance: "none",
+          textOverflow: "ellipsis",
+          cursor: "pointer",
+        }}
+      >
+        {value === "" && <option value="">{placeholder}</option>}
+        {options.map((o) => (
+          <option key={o} value={o} style={{ color: "#101B3D" }}>
+            {o}
+          </option>
+        ))}
+      </select>
+      <ChevronDown size={18} color={t.textMuted} aria-hidden="true" style={{ position: "absolute", right: 14, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
     </div>
   );
 }
