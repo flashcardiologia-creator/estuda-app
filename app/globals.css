@@ -233,3 +233,56 @@ input {
     animation: none !important;
   }
 }
+
+/* Barra de conhecimento do Cronograma (input range). As cores vêm do tema por variáveis na própria barra:
+   --fill (parte preenchida e bolinha), --track (trilho), --ring (contorno da bolinha, igual ao fundo do cartão)
+   e --pct (quanto do trilho está preenchido, em %). Sem isso o trilho nativo fica branco no tema escuro. */
+.cron-range {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 32px;
+  margin: 4px 0 0;
+  background: transparent;
+  cursor: pointer;
+}
+.cron-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(to right, var(--fill) 0 var(--pct), var(--track) var(--pct) 100%);
+}
+.cron-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  margin-top: -9px;
+  border-radius: 50%;
+  background: var(--fill);
+  border: 3px solid var(--ring);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+.cron-range::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--track);
+}
+.cron-range::-moz-range-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill);
+}
+.cron-range::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--fill);
+  border: 3px solid var(--ring);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+.cron-range:focus-visible {
+  outline: 2px solid var(--fill);
+  outline-offset: 3px;
+  border-radius: 8px;
+}

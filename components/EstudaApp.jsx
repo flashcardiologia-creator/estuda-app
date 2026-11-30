@@ -18,6 +18,7 @@ import { DailyMissionScreen, DailyDoneScreen } from "@/components/screens/DailyM
 import { ChallengesScreen } from "@/components/screens/ChallengesScreen";
 import { RankingScreen } from "@/components/screens/RankingScreen";
 import { StatsScreen } from "@/components/screens/StatsScreen";
+import { ScheduleScreen } from "@/components/screens/ScheduleScreen";
 import { PaywallScreen } from "@/components/screens/PaywallScreen";
 import { AdminStatsScreen } from "@/components/screens/AdminStatsScreen";
 import { CouponOffer } from "@/components/screens/CouponOffer";
@@ -107,6 +108,7 @@ const HIDDEN_HEADER_SCREENS = [
   "flashcards-select",
   "challenges",
   "plans",
+  "schedule",
 ];
 
 const nowMs = () => Date.now();
@@ -1086,6 +1088,8 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
   // Sem assinatura ativa, Questões e Flashcards mostram a tela de assinatura no lugar.
   // A Missão diária e os Desafios têm as próprias telas e continuam livres.
   const paywalled = !access.active && LOCKED_SCREENS.includes(screen);
+  // O Cronograma ainda é protótipo: só a conta administradora (a mesma do Painel de dados) abre; para as outras o cartão fica travado.
+  const isAdminUser = ADMIN_DASHBOARD_EMAILS.includes((userEmail || "").toLowerCase());
   const showHeader = !HIDDEN_HEADER_SCREENS.includes(screen) && !challengeAnswering;
   return (
     <div id="swipe-root">
@@ -1110,8 +1114,11 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
           missionDone={missionDone}
           onOpenDaily={() => (missionDone ? setScreen("daily-done") : startDaily())}
           pendingChallengesCount={challenges.filter((c) => c.status === "pending" && c.myAnswered < c.qtd).length}
+          scheduleLocked={!isAdminUser}
         />
       )}
+
+      {screen === "schedule" && isAdminUser && <ScheduleScreen supabase={supabase} userId={userId} allQuestions={allQuestions} onBack={() => setScreen("home")} />}
 
       {screen === "account" && (
         <AccountScreen

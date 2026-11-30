@@ -38,7 +38,8 @@ const MISSION_TONES = {
   light: { pending: { hero: "#EDB9C4", accent: "#B4173E" }, done: { hero: "#C2E5D0", accent: "#238B50" } },
 };
 
-export function HomeScreen({ name, onNavigate, missionDone, onOpenDaily, pendingChallengesCount = 0, locked = false }) {
+// scheduleLocked: o Cronograma ainda é protótipo e só a conta administradora abre; para as outras o cartão fica travado ("Em breve").
+export function HomeScreen({ name, onNavigate, missionDone, onOpenDaily, pendingChallengesCount = 0, locked = false, scheduleLocked = true }) {
   const t = useT();
   const tone = MISSION_TONES[t.name === "dark" ? "dark" : "light"][missionDone ? "done" : "pending"];
   const missionAccent = tone.accent || t.red; // no escuro, o vermelho pendente vem do tema
@@ -62,7 +63,14 @@ export function HomeScreen({ name, onNavigate, missionDone, onOpenDaily, pending
           <HomeBox icon={<Swords />} title="Desafios" onClick={() => onNavigate("challenges")} accentColor="#9B6BFF" />
           {pendingChallengesCount > 0 && <PendingChallengesBadge count={pendingChallengesCount} bg={t.bg} />}
         </div>
-        <HomeBox icon={<CalendarDays />} title="Cronograma" locked lockLabel="Em breve" accentColor="#22C55E" />
+        <HomeBox
+          icon={<CalendarDays />}
+          title="Cronograma"
+          locked={scheduleLocked}
+          lockLabel={scheduleLocked ? "Em breve" : undefined}
+          onClick={() => onNavigate("schedule")}
+          accentColor="#22C55E"
+        />
       </div>
     </div>
   );
