@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { BookOpen, Hash, ChevronLeft, ChevronRight, Clock, Award, History, Settings, Trash2, Lock, RotateCw } from "lucide-react";
 import { useT } from "@/components/theme/ThemeProvider";
 import { ScreenHeader, ExpandBox, Chip, FontSizePicker, Toggle, PrimaryButton, DropdownList } from "@/components/ui/Primitives";
@@ -66,6 +66,10 @@ export function QuestionsFilterScreen({
   const [sessionError, setSessionError] = useState("");
   const [pagina, setPagina] = useState(0);
   const [startError, setStartError] = useState("");
+  // Enquanto as primeiras questões baixam, o botão mostra "Carregando…" e não aceita outro toque.
+  // A ref fecha a brecha entre o toque e a tela repintar com o botão desabilitado.
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
 
   // Sessões antigas: 2 por página (até 10 sessões = 5 páginas).
   const totalPaginas = Math.max(1, Math.ceil(pastSessions.length / SESSOES_POR_PAGINA));
@@ -176,11 +180,17 @@ export function QuestionsFilterScreen({
   const subSomente = (descricao, n) => (!answeredIds || n == null ? "Carregando o seu histórico…" : faltando.length ? descricao : `${descricao} · ${n} agora`);
 
   const iniciar = async () => {
+    if (startingRef.current) return;
+    startingRef.current = true;
+    setStarting(true);
     setStartError("");
     try {
       await onStart();
     } catch (err) {
       setStartError(err?.message || "Não foi possível iniciar as questões.");
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
     }
   };
 
@@ -439,14 +449,14 @@ export function QuestionsFilterScreen({
                 : `${previewCount} questões encontradas`}
           </div>
           {hasSavedSession && (
-            <PrimaryButton full variant="ghost" color={t.name === "light" ? t.surface : undefined} onClick={onContinue}>
+            <PrimaryButton full variant="ghost" color={t.name === "light" ? t.surface : undefined} onClick={onContinue} disabled={starting}>
               <RotateCw size={14} style={{ marginRight: 6, verticalAlign: -2 }} />
               Continuar Sessão
             </PrimaryButton>
           )}
           {startError && <div style={{ fontSize: 12.5, color: t.red, textAlign: "center" }}>{startError}</div>}
-          <PrimaryButton full disabled={faltando.length > 0 || previewCount === 0 || !historicoPronto} onClick={iniciar}>
-            Iniciar Questões
+          <PrimaryButton full disabled={faltando.length > 0 || previewCount === 0 || !historicoPronto || starting} onClick={iniciar}>
+            {starting ? "Carregando…" : "Iniciar Questões"}
           </PrimaryButton>
         </div>
       </div>

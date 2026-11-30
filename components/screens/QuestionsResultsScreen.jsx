@@ -44,6 +44,7 @@ export function QuestionsResultsScreen({ session, questionsById, optionsByQuesti
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               {session.ids.map((qid) => {
                 const q = questionsById[qid];
+                if (!q) return null; // não chegou a ser baixada (falha de conexão ao finalizar)
                 const options = optionsByQuestion[qid] || [];
                 const a = session.answers[qid];
                 return (

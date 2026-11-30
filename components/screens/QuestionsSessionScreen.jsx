@@ -7,6 +7,9 @@ import { PrimaryButton } from "@/components/ui/Primitives";
 import { QuestionCard } from "@/components/screens/QuestionCard";
 import { ReportButton, ReportIssueModal } from "@/components/ui/ReportIssue";
 
+// Quantas questões, a partir da atual, a tela garante já baixadas (a sessão abre só com as primeiras e o resto chega atrás).
+const LOOKAHEAD = 10;
+
 function formatClock(ms) {
   const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
   const m = Math.floor(totalSeconds / 60);
@@ -27,6 +30,7 @@ export function QuestionsSessionScreen({
   onAnswer,
   onFinish,
   onBack,
+  onNeedQuestions,
 }) {
   const t = useT();
   const [responding, setResponding] = useState(false);
@@ -39,6 +43,8 @@ export function QuestionsSessionScreen({
     timerActive ? session.startedAt + session.durationMs - Date.now() : null
   );
   const finishedByTimerRef = useRef(false);
+  // idx da questão cujo download falhou (null = nenhum). Só vale enquanto a pessoa está nela e ela não chegou.
+  const [failedAt, setFailedAt] = useState(null);
 
   useEffect(() => {
     if (!timerActive) return;
@@ -68,7 +74,19 @@ export function QuestionsSessionScreen({
   const struckLetras = session.struck?.[qid] || [];
   const isLast = idx === total - 1;
 
-  if (!q) return null;
+  // Garante a questão atual e as próximas já baixadas. Se a pessoa pular para uma que ainda não chegou, ela é pedida
+  // na hora (junto com o lote que já estiver em download). Voltar a uma questão que falhou tenta de novo sozinho.
+  useEffect(() => {
+    if (!onNeedQuestions) return;
+    Promise.resolve(onNeedQuestions(session.ids.slice(idx, idx + LOOKAHEAD))).catch(() => setFailedAt(idx));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [idx, session.ids]);
+
+  const loadFailed = !q && failedAt === idx;
+  const retryLoad = () => {
+    setFailedAt(null);
+    Promise.resolve(onNeedQuestions?.(session.ids.slice(idx, idx + LOOKAHEAD))).catch(() => setFailedAt(idx));
+  };
 
   const selectOption = (letra) => {
     if (answered) return;
@@ -267,6 +285,22 @@ export function QuestionsSessionScreen({
       </div>
 
       <div style={{ padding: "12px 22px 22px" }}>
+        {!q ? (
+          <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 16, padding: "36px 20px", textAlign: "center" }}>
+            {loadFailed ? (
+              <>
+                <div style={{ fontSize: 14, color: t.text, marginBottom: 14, lineHeight: 1.5 }}>
+                  Não foi possível carregar esta questão. Verifique a conexão e tente de novo.
+                </div>
+                <PrimaryButton onClick={retryLoad}>Tentar de novo</PrimaryButton>
+              </>
+            ) : (
+              <div role="status" style={{ fontSize: 14, color: t.textMuted }}>
+                Carregando questão…
+              </div>
+            )}
+          </div>
+        ) : (
         <QuestionCard
           q={q}
           options={options}
@@ -284,6 +318,7 @@ export function QuestionsSessionScreen({
           struckLetras={struckLetras}
           onToggleStruck={toggleStruck}
         />
+        )}
 
         <div style={{ display: "flex", gap: 10, marginTop: 26 }}>
           <div style={{ flex: 1 }}>

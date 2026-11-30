@@ -111,6 +111,12 @@ const HIDDEN_HEADER_SCREENS = [
 
 const nowMs = () => Date.now();
 
+// Sessão de questões em duas etapas: ela abre com as primeiras SESSION_FIRST_BATCH questões prontas (texto e
+// alternativas) e o resto chega em lotes de SESSION_BATCH, em segundo plano. O tempo para abrir não depende de a
+// sessão ter 10 ou 500 questões.
+const SESSION_FIRST_BATCH = 10;
+const SESSION_BATCH = 50;
+
 const DEFAULT_FILTERS = {
   temas: [],
   anos: [],
@@ -544,7 +550,99 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
   );
 
   /* ---- Questões ---- */
+  // Andamento do carregamento da sessão aberta: base = linha leve de cada questão (por id), loaded = ids que já estão
+  // na tela, pending = ids em download (id -> promessa), mostrarAntigas = se cada lote traz também a última resposta.
+  // Trocar o objeto (nova sessão, Voltar, finalizar) faz o que ainda estiver chegando ser descartado.
+  const sessionLoadRef = useRef(null);
+
+  // Baixa o que a tela precisa das questões `ids`: textos, alternativas (sem o gabarito) e, só com "mostrar respostas
+  // antigas", a última resposta da pessoa em cada uma. Devolve tudo pronto para entrar na sessão.
+  const fetchSessionBatch = async (ids, base, mostrarAntigas) => {
+    await hydrateTexts(ids);
+    const questions = ids.map((id) => ({ ...base[id], ...textsRef.current[id] }));
+    const [options, hist] = await Promise.all([
+      fetchOptionsForQuestions(supabase, ids),
+      mostrarAntigas ? fetchAttemptHistory(supabase, userId, ids) : Promise.resolve({}),
+    ]);
+    const selected = {};
+    const answers = {};
+    const prefilled = {};
+    if (mostrarAntigas) {
+      const attemptedIds = ids.filter((id) => hist[id]?.length);
+      if (attemptedIds.length) {
+        const answerKeyOptions = await fetchOptionsWithAnswerKey(supabase, attemptedIds);
+        for (const id of attemptedIds) {
+          const correctOption = answerKeyOptions[id]?.find((o) => o.correta)?.letra;
+          const lastAttempt = hist[id][hist[id].length - 1];
+          if (correctOption && lastAttempt) {
+            selected[id] = lastAttempt.selected;
+            answers[id] = {
+              selected: lastAttempt.selected,
+              correct: lastAttempt.correct,
+              correct_option: correctOption,
+              annulled: optionsAreAnnulled(answerKeyOptions[id]),
+            };
+            prefilled[id] = true;
+          }
+        }
+      }
+    }
+    return { questions, options, selected, answers, prefilled };
+  };
+
+  // Garante na sessão aberta as questões `ids` que ainda não chegaram: junta com o lote que já estiver em download
+  // (nunca baixa a mesma questão duas vezes) e só termina quando todas chegaram. Rejeita se algum download falhar;
+  // se a sessão foi trocada ou fechada no meio do caminho, termina em silêncio.
+  const loadSessionIds = async (ids, run = sessionLoadRef.current) => {
+    if (!run || sessionLoadRef.current !== run) return;
+    const todo = ids.filter((id) => run.base[id] && !run.loaded.has(id) && !run.pending.has(id));
+    const jobs = new Set(ids.map((id) => run.pending.get(id)).filter(Boolean));
+    if (todo.length) {
+      const job = (async () => {
+        try {
+          const batch = await fetchSessionBatch(todo, run.base, run.mostrarAntigas);
+          if (sessionLoadRef.current !== run) return;
+          setSessionQuestionsById((prev) => ({ ...prev, ...Object.fromEntries(batch.questions.map((q) => [q.id, q])) }));
+          setSessionOptionsByQuestion((prev) => ({ ...prev, ...batch.options }));
+          if (run.mostrarAntigas) {
+            // O que a pessoa já fez na sessão vale mais: ela só mexe em questões que já chegaram.
+            setSession((s) =>
+              s && {
+                ...s,
+                selected: { ...batch.selected, ...s.selected },
+                answers: { ...batch.answers, ...s.answers },
+                prefilled: { ...batch.prefilled, ...s.prefilled },
+              }
+            );
+          }
+          todo.forEach((id) => run.loaded.add(id));
+        } finally {
+          todo.forEach((id) => run.pending.delete(id));
+        }
+      })();
+      todo.forEach((id) => run.pending.set(id, job));
+      jobs.add(job);
+    }
+    const results = await Promise.allSettled([...jobs]);
+    const failed = results.find((r) => r.status === "rejected");
+    if (failed && sessionLoadRef.current === run) throw failed.reason;
+  };
+
+  // Segunda etapa: traz, em ordem e em segundo plano, o que falta da sessão. Se um lote falhar de vez (3 tentativas),
+  // para por aqui: a tela pede de novo a questão em que a pessoa estiver quando ela chegar nela.
+  const loadRestOfSession = async (run, ids) => {
+    for (let i = 0; i < ids.length; i += SESSION_BATCH) {
+      if (sessionLoadRef.current !== run) return;
+      try {
+        await withRetry(() => loadSessionIds(ids.slice(i, i + SESSION_BATCH), run), 3, 1000);
+      } catch {
+        return;
+      }
+    }
+  };
+
   const startQuestions = async () => {
+    sessionLoadRef.current = null;
     // Sorteia primeiro e só depois corta na quantidade escolhida (5, 10, ... ou "Todas").
     // "Apenas resolvidas / inéditas / que errei": confere na hora o histórico da pessoa (não depende do que a tela carregou antes).
     let answeredNow = null;
@@ -560,56 +658,39 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     }
     const sorted = shuffle(applyQuestionFilters(allQuestions, filters, favorites, answeredNow, wrongNow));
     const filtered = Number.isInteger(filters.quantidade) ? sorted.slice(0, filters.quantidade) : sorted;
-    // Garante os textos (enunciado/comentários) das questões escolhidas: espera o
-    // download em segundo plano e baixa na hora só o que ainda faltar.
-    if (textsBgRef.current) await textsBgRef.current;
-    await hydrateTexts(filtered.map((q) => q.id));
-    const pool = filtered.map((q) => (textsRef.current[q.id] ? { ...q, ...textsRef.current[q.id] } : q));
-    const ids = pool.map((q) => q.id);
-    const [options, hist] = await Promise.all([
-      fetchOptionsForQuestions(supabase, ids),
-      fetchAttemptHistory(supabase, userId, ids),
-    ]);
+    const ids = filtered.map((q) => q.id);
+    const run = {
+      base: Object.fromEntries(filtered.map((q) => [q.id, q])),
+      loaded: new Set(),
+      pending: new Map(),
+      mostrarAntigas: !!filters.mostrarAntigas,
+    };
 
-    let initialSelected = {};
-    let initialAnswers = {};
-    let initialPrefilled = {};
-    if (filters.mostrarAntigas) {
-      const attemptedIds = ids.filter((id) => hist[id]?.length);
-      if (attemptedIds.length) {
-        const answerKeyOptions = await fetchOptionsWithAnswerKey(supabase, attemptedIds);
-        for (const id of attemptedIds) {
-          const correctOption = answerKeyOptions[id]?.find((o) => o.correta)?.letra;
-          const lastAttempt = hist[id][hist[id].length - 1];
-          if (correctOption && lastAttempt) {
-            initialSelected[id] = lastAttempt.selected;
-            initialAnswers[id] = {
-              selected: lastAttempt.selected,
-              correct: lastAttempt.correct,
-              correct_option: correctOption,
-              annulled: optionsAreAnnulled(answerKeyOptions[id]),
-            };
-            initialPrefilled[id] = true;
-          }
-        }
-      }
-    }
+    // Etapa 1: só as primeiras questões ficam prontas antes de abrir (textos e alternativas; com "mostrar respostas
+    // antigas", também a última resposta delas). Não espera o download dos textos de todas as questões do app.
+    const firstIds = ids.slice(0, SESSION_FIRST_BATCH);
+    const first = await fetchSessionBatch(firstIds, run.base, run.mostrarAntigas);
+    firstIds.forEach((id) => run.loaded.add(id));
 
     const newSession = {
       ids,
       index: 0,
-      selected: initialSelected,
-      answers: initialAnswers,
-      prefilled: initialPrefilled,
+      selected: first.selected,
+      answers: first.answers,
+      prefilled: first.prefilled,
       struck: {},
       startedAt: filters.cronometro ? nowMs() : null,
       durationMs: filters.cronometro ? filters.minutos * 60 * 1000 : null,
     };
-    setSessionQuestionsById(Object.fromEntries(pool.map((q) => [q.id, q])));
-    setSessionOptionsByQuestion(options);
+    sessionLoadRef.current = run;
+    setSessionQuestionsById(Object.fromEntries(first.questions.map((q) => [q.id, q])));
+    setSessionOptionsByQuestion(first.options);
     setSession(newSession);
     startSessionRecord(ids, newSession);
     setScreen("questions-session");
+
+    // Etapa 2: o resto chega atrás, em lotes (e a tela pede na hora a questão em que a pessoa estiver, se ela chegar antes).
+    if (ids.length > SESSION_FIRST_BATCH) loadRestOfSession(run, ids.slice(SESSION_FIRST_BATCH));
   };
 
   // Cria o registro da sessão no histórico (as 10 últimas ficam guardadas). Se não
@@ -653,6 +734,7 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     const byId = Object.fromEntries(allQuestions.map((q) => [q.id, q]));
     const pool = ids.map((id) => (textsRef.current[id] ? { ...byId[id], ...textsRef.current[id] } : byId[id]));
     const options = await fetchOptionsForQuestions(supabase, ids);
+    sessionLoadRef.current = null; // esta sessão já vem inteira: descarta o que a anterior ainda estiver baixando
     const saved = full.filters || {};
     setFilters((f) => ({ ...f, modoProva: !!saved.modoProva, mostrarAntigas: !!saved.mostrarAntigas, esconderTemas: !!saved.esconderTemas }));
     const restored = unpackProgress(full.progress, ids);
@@ -685,6 +767,19 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     setSessionQuestionsById(savedSession.questionsById);
     setSessionOptionsByQuestion(savedSession.optionsByQuestion);
     setScreen("questions-session");
+
+    // Se a pessoa saiu antes de o resto da sessão chegar, retoma o download do que ficou faltando.
+    const ids = savedSession.session.ids;
+    const wanted = new Set(ids);
+    const run = {
+      base: Object.fromEntries(allQuestions.filter((q) => wanted.has(q.id)).map((q) => [q.id, q])),
+      loaded: new Set(ids.filter((id) => savedSession.questionsById[id] && savedSession.optionsByQuestion[id])),
+      pending: new Map(),
+      mostrarAntigas: !!savedSession.mostrarAntigas,
+    };
+    sessionLoadRef.current = run;
+    const missing = ids.filter((id) => !run.loaded.has(id));
+    if (missing.length) loadRestOfSession(run, missing);
   };
 
   // Abre uma questão sozinha, vinda do painel de dados. Não cria registro no histórico de sessões, não
@@ -697,6 +792,7 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     const q = textsRef.current[qid] ? { ...base, ...textsRef.current[qid] } : base;
     const options = await fetchOptionsForQuestions(supabase, [qid]);
     sessionRecordRef.current = null;
+    sessionLoadRef.current = null;
     setSessionQuestionsById({ [qid]: q });
     setSessionOptionsByQuestion(options);
     setSession({ ids: [qid], index: 0, selected: {}, answers: {}, prefilled: {}, struck: {}, startedAt: null, durationMs: null });
@@ -721,7 +817,9 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
       questionsById: sessionQuestionsById,
       optionsByQuestion: sessionOptionsByQuestion,
       recordId: sessionRecordRef.current,
+      mostrarAntigas: !!sessionLoadRef.current?.mostrarAntigas,
     });
+    sessionLoadRef.current = null; // o que ainda estava chegando é descartado; "Continuar" retoma de onde parou
     setSession(null);
     setScreen("questions-filters");
   };
@@ -737,9 +835,12 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
       return;
     }
     if (filters.modoProva) {
+      // A revisão mostra todas as questões: espera as que ainda estão chegando. Se alguma não chegar, só ela fica fora.
+      await loadSessionIds(session.ids).catch(() => {});
       const withKey = await fetchOptionsWithAnswerKey(supabase, session.ids);
       setSessionOptionsByQuestion(withKey);
     }
+    sessionLoadRef.current = null;
     // Sessão concluída não fica em "Sessões antigas": o registro é apagado ao finalizar.
     const finishedId = sessionRecordRef.current;
     sessionRecordRef.current = null;
@@ -1093,6 +1194,7 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
           onAnswer={answerQuestion}
           onFinish={finishQuestions}
           onBack={backFromSession}
+          onNeedQuestions={(ids) => loadSessionIds(ids)}
         />
       )}
 
