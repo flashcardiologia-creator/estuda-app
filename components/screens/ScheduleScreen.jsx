@@ -1,19 +1,21 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, Sparkles, TriangleAlert } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, Sparkles, TriangleAlert } from "lucide-react";
 import { useT } from "@/components/theme/ThemeProvider";
-import { PrimaryButton, ScreenHeader } from "@/components/ui/Primitives";
+import { PrimaryButton, ScreenHeader, Toggle } from "@/components/ui/Primitives";
 import { ReorderList } from "@/components/ui/ReorderList";
 import { fetchFlashcardMeta } from "@/lib/data/flashcards";
+import { deriveFilterOptions } from "@/lib/data/questions";
 import { getFullStats } from "@/lib/data/stats";
 import { todayStr } from "@/lib/util";
 import {
+  DEFAULT_DAYS_PER_WEEK,
   DEFAULT_KNOWLEDGE,
-  DEFAULT_WEEKDAYS,
   MIN_DAYS_PER_THEME,
   WEEKDAYS,
   addDaysStr,
+  addMonths,
   autoDays,
   buildPlan,
   clearSchedule,
@@ -24,17 +26,24 @@ import {
   knowledgeLabel,
   listStudyDays,
   loadSchedule,
+  lockedReserve,
+  monthGrid,
+  monthLabel,
+  monthOf,
+  planDayMap,
   reconcileOrder,
   recommendOrder,
   saveSchedule,
   suggestKnowledge,
+  themeReviewDays,
+  weekdaysForCount,
 } from "@/lib/schedule";
 
 // Cronograma anual (protótipo, só para a conta administradora; ver ADMIN_DASHBOARD_EMAILS em lib/access.js).
-// Cinco passos: 1) conhecimento prévio de cada tema, 2) prazo (data da prova) e dias da semana de estudo, 3) ordem dos
+// Cinco passos: 1) conhecimento prévio de cada tema, 2) configurações (prova, data da prova, dias por semana e reserva de revisão), 3) ordem dos
 // temas (sugerida, e a pessoa arrasta para mudar), 4) duração de cada tema (proporcional ao conteúdo e ao conhecimento,
 // com ajuste manual) e 5) o cronograma pronto. Por enquanto o resultado fica guardado só neste aparelho (lib/schedule.js).
-const STEPS = ["Conhecimento", "Prazo", "Ordem", "Duração", "Cronograma"];
+const STEPS = ["Conhecimento", "Configurações", "Ordem", "Duração", "Cronograma"];
 const ROW_HEIGHT = 60;
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -56,7 +65,11 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
   const [step, setStep] = useState(saved?.done ? 4 : 0);
   const [knowledge, setKnowledge] = useState(saved?.knowledge || {});
   const [examDate, setExamDate] = useState(isDateStr(saved?.examDate) ? saved.examDate : "");
-  const [weekdays, setWeekdays] = useState(Array.isArray(saved?.weekdays) && saved.weekdays.length ? saved.weekdays : DEFAULT_WEEKDAYS);
+  // Quantos dias por semana (1 a 7); o app escolhe quais (weekdaysForCount). Planos guardados antes dessa opção mantêm os dias que tinham.
+  const [weekdays, setWeekdays] = useState(Array.isArray(saved?.weekdays) && saved.weekdays.length ? saved.weekdays : weekdaysForCount(DEFAULT_DAYS_PER_WEEK));
+  const [daysPerWeek, setDaysPerWeek] = useState(saved?.daysPerWeek >= 1 && saved?.daysPerWeek <= 7 ? saved.daysPerWeek : Array.isArray(saved?.weekdays) && saved.weekdays.length ? saved.weekdays.length : DEFAULT_DAYS_PER_WEEK);
+  const [reviewLock, setReviewLock] = useState(saved?.reviewLock !== false); // reserva travada de 10% para a revisão geral
+  const [exam, setExam] = useState(typeof saved?.exam === "string" ? saved.exam : ""); // instituição da prova; "" = outras
   const [customOrder, setCustomOrder] = useState(Array.isArray(saved?.order) ? saved.order : null); // null = a ordem sugerida
   const [daysEdit, setDaysEdit] = useState(saved?.daysEdit || null); // null = distribuição automática
   const [startDate, setStartDate] = useState(isDateStr(saved?.startDate) ? saved.startDate : today);
@@ -103,35 +116,63 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     [themes, dark]
   );
 
+  // Provas do banco de questões (uma opção para cada instituição que tem questões) e a incidência de cada tema na prova escolhida.
+  const examOptions = useMemo(() => {
+    const present = new Set(allQuestions.map((q) => q.instituicao).filter(Boolean));
+    return deriveFilterOptions(allQuestions).instituicoes.filter((i) => present.has(i));
+  }, [allQuestions]);
+  const activeExam = exam && examOptions.includes(exam) ? exam : "";
+  const examCounts = useMemo(() => {
+    if (!activeExam) return null;
+    const c = {};
+    for (const q of allQuestions) if (q.instituicao === activeExam && q.tema) c[q.tema] = (c[q.tema] || 0) + 1;
+    return c;
+  }, [activeExam, allQuestions]);
+  const examTotal = examCounts ? themes.reduce((sum, n) => sum + (examCounts[n] || 0), 0) : 0;
+
   const studyDays = useMemo(() => listStudyDays(startDate, examDate, weekdays), [startDate, examDate, weekdays]);
   const totalDays = studyDays.length;
-  const recommended = useMemo(() => recommendOrder(themes, volumes, kn), [themes, volumes, kn]);
+  const recommended = useMemo(() => recommendOrder(themes, volumes, kn, examCounts), [themes, volumes, kn, examCounts]);
   const order = useMemo(() => (customOrder ? reconcileOrder(customOrder, themes) : recommended), [customOrder, recommended, themes]);
-  const auto = useMemo(() => autoDays(themes, volumes, kn, totalDays), [themes, volumes, kn, totalDays]);
-  // Ajuste manual vale enquanto couber nos dias disponíveis; o que não for usado vira a revisão geral do fim.
+
+  // 10% dos dias de estudo ficam travados para a revisão geral (e servem de dias extras caso o estudo atrase).
+  const locked = reviewLock ? lockedReserve(totalDays) : 0;
+  const auto = useMemo(() => autoDays(themes, volumes, kn, totalDays, locked, examCounts), [themes, volumes, kn, totalDays, locked, examCounts]);
+  // Ajuste manual vale enquanto couber nos dias dos temas (total menos a reserva travada).
   const days = useMemo(() => {
     if (!daysEdit) return auto;
     const merged = Object.fromEntries(themes.map((n) => [n, daysEdit[n] ?? auto[n]]));
-    return Object.values(merged).reduce((a, b) => a + b, 0) <= totalDays ? merged : auto;
-  }, [daysEdit, auto, themes, totalDays]);
+    return Object.values(merged).reduce((a, b) => a + b, 0) <= totalDays - locked ? merged : auto;
+  }, [daysEdit, auto, themes, totalDays, locked]);
   const used = themes.reduce((sum, n) => sum + (days[n] || 0), 0);
-  const pool = totalDays - used;
+  // Dias que a pessoa tirou de um tema e ainda não deu a outro: vão para a revisão geral, junto com a reserva travada.
+  const free = totalDays - locked - used;
+  const reviewTotal = locked + free;
   const plan = useMemo(() => buildPlan({ order, days, studyDays, volumes }), [order, days, studyDays, volumes]);
 
   const daysToExam = isDateStr(examDate) ? diffDays(today, examDate) : null;
   const examOk = daysToExam !== null && daysToExam > 0;
-  const canNext = step === 0 ? themes.length > 0 : step === 1 ? examOk && weekdays.length > 0 && totalDays > 0 : true;
+  const canNext = step === 0 ? themes.length > 0 : step === 1 ? examOk && totalDays > 0 : true;
 
   const setK = (name, v) => {
     setKnowledge((k) => ({ ...k, [name]: v }));
     setDaysEdit(null);
   };
-  const toggleWeekday = (v) => {
-    setWeekdays((w) => (w.includes(v) ? w.filter((x) => x !== v) : [...w, v]));
+  const chooseDaysPerWeek = (n) => {
+    setDaysPerWeek(n);
+    setWeekdays(weekdaysForCount(n));
+    setDaysEdit(null);
+  };
+  const chooseExam = (value) => {
+    setExam(value);
+    setDaysEdit(null);
+  };
+  const toggleReviewLock = (on) => {
+    setReviewLock(on);
     setDaysEdit(null);
   };
   const bump = (name, delta) => {
-    if (delta > 0 && pool <= 0) return;
+    if (delta > 0 && free <= 0) return;
     if (delta < 0 && (days[name] || 0) <= 1) return;
     setDaysEdit({ ...days, [name]: (days[name] || 0) + delta });
   };
@@ -165,6 +206,9 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
       knowledge: kn,
       examDate,
       weekdays,
+      daysPerWeek,
+      reviewLock,
+      exam: activeExam,
       order: customOrder, // null = a sugerida
       daysEdit: daysEdit ? days : null,
       startDate,
@@ -178,7 +222,10 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     clearSchedule(userId);
     setKnowledge({});
     setExamDate("");
-    setWeekdays(DEFAULT_WEEKDAYS);
+    setWeekdays(weekdaysForCount(DEFAULT_DAYS_PER_WEEK));
+    setDaysPerWeek(DEFAULT_DAYS_PER_WEEK);
+    setReviewLock(true);
+    setExam("");
     setCustomOrder(null);
     setDaysEdit(null);
     setStartDate(today);
@@ -192,6 +239,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     setStep(0);
   };
 
+  const fieldLabel = { display: "block", fontSize: 12.5, fontWeight: 700, color: t.textMuted, marginBottom: 6 };
   const card = { background: t.surface, border: `1px solid ${t.border}`, borderRadius: 16, padding: 16 };
   const h2 = { fontSize: 18, fontWeight: 700, color: t.text, margin: "0 0 6px" };
   const sub = { fontSize: 13.5, color: t.textMuted, lineHeight: 1.5, margin: "0 0 14px" };
@@ -246,42 +294,79 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     </>
   );
 
+  // Interruptor da reserva de 10% (passos 2 e 4 mostram o mesmo, ligado ao mesmo estado).
+  const renderReviewToggle = () => (
+    <Toggle
+      checked={reviewLock}
+      onChange={toggleReviewLock}
+      label="Reservar 10% dos dias para revisão geral"
+      sub={reviewLock ? "Ficam travados no fim e servem de dias extras caso o estudo atrase." : "Sem reserva: todos os dias vão para os temas e não sobram dias extras no fim."}
+    />
+  );
+
   const tomorrow = addDaysStr(today, 1);
   const renderDates = () => (
     <>
-      <h2 style={h2}>Prazo e dias de estudo</h2>
-      <p style={sub}>O cronograma vai de hoje até o dia anterior à prova, só nos dias da semana que você escolher.</p>
-      <div style={{ ...card, display: "flex", flexDirection: "column", gap: 14 }}>
+      <h2 style={h2}>Configurações</h2>
+      <p style={sub}>Informe a prova, a data dela e quantos dias por semana você estuda. O cronograma vai de hoje até o dia anterior à prova.</p>
+
+      <div style={{ ...card, marginBottom: 12 }}>
+        <label htmlFor="cron-prova-qual" style={fieldLabel}>
+          QUAL PROVA VOCÊ VAI PRESTAR?
+        </label>
+        <div style={{ position: "relative" }}>
+          <select
+            id="cron-prova-qual"
+            className="cron-select"
+            value={activeExam}
+            onChange={(e) => chooseExam(e.target.value)}
+            style={{ border: `1px solid ${t.border}`, background: t.surfaceAlt, color: t.text, colorScheme: dark ? "dark" : "light", cursor: "pointer" }}
+          >
+            {examOptions.map((i) => (
+              <option key={i} value={i}>
+                {i}
+              </option>
+            ))}
+            <option value="">Outras</option>
+          </select>
+          <ChevronDown size={18} color={t.textMuted} style={{ position: "absolute", right: 14, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
+        </div>
+        <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 8, lineHeight: 1.45 }}>
+          {activeExam
+            ? `Vamos usar as ${plural(examTotal, "questão", "questões")} de ${activeExam} que estão no banco para dar mais tempo aos temas que mais caem nessa prova. Temas sem questões nela ainda recebem um tempo mínimo.${examTotal < 30 ? " Como são poucas questões, a estatística pesa menos." : ""}`
+            : "Sem uma prova do banco, o tempo de cada tema vem só do tamanho do conteúdo (questões e flashcards)."}
+        </div>
+      </div>
+
+      <div style={{ ...card, display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
         <div>
           <div style={{ fontSize: 12.5, fontWeight: 700, color: t.textMuted, marginBottom: 4 }}>HOJE</div>
           <div style={{ fontSize: 16, fontWeight: 700, color: t.text }}>{formatDayWeek(today)}</div>
         </div>
-        <div>
-          <label htmlFor="cron-prova" style={{ display: "block", fontSize: 12.5, fontWeight: 700, color: t.textMuted, marginBottom: 6 }}>
+        <div style={{ minWidth: 0 }}>
+          <label htmlFor="cron-prova" style={fieldLabel}>
             DATA DA PROVA
           </label>
-          <input
-            id="cron-prova"
-            type="date"
-            min={tomorrow}
-            value={examDate}
-            onChange={(e) => {
-              setExamDate(e.target.value);
-              setDaysEdit(null);
-            }}
-            style={{
-              width: "100%",
-              boxSizing: "border-box",
-              padding: "12px 14px",
-              borderRadius: 12,
-              border: `1px solid ${t.border}`,
-              background: t.surfaceAlt,
-              color: t.text,
-              fontSize: 16,
-              fontFamily: "inherit",
-              colorScheme: dark ? "dark" : "light",
-            }}
-          />
+          <div style={{ position: "relative" }}>
+            <input
+              id="cron-prova"
+              className="cron-date"
+              type="date"
+              min={tomorrow}
+              value={examDate}
+              onChange={(e) => {
+                setExamDate(e.target.value);
+                setDaysEdit(null);
+              }}
+              style={{ border: `1px solid ${t.border}`, background: t.surfaceAlt, color: t.text, colorScheme: dark ? "dark" : "light" }}
+            />
+            {/* No iPhone o campo de data vazio não mostra nada; este aviso só aparece lá (ver .cron-date-hint em globals.css). */}
+            {!examDate && (
+              <span className="cron-date-hint" aria-hidden="true" style={{ color: t.textMuted }}>
+                Toque para escolher a data
+              </span>
+            )}
+          </div>
           {examDate && !examOk && (
             <div style={{ fontSize: 12.5, color: t.red, marginTop: 6 }}>Escolha uma data depois de hoje.</div>
           )}
@@ -295,21 +380,25 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
       </div>
 
       <div style={{ ...card, marginTop: 12 }}>
-        <div style={{ fontSize: 12.5, fontWeight: 700, color: t.textMuted, marginBottom: 8 }}>DIAS DA SEMANA QUE VOCÊ VAI ESTUDAR</div>
-        <div role="group" aria-label="Dias da semana" style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 6 }}>
-          {WEEKDAYS.map((d) => {
-            const on = weekdays.includes(d.value);
+        <div id="cron-dias-label" style={{ fontSize: 12.5, fontWeight: 700, color: t.textMuted, marginBottom: 8 }}>
+          QUANTOS DIAS POR SEMANA VOCÊ VAI ESTUDAR?
+        </div>
+        <div role="radiogroup" aria-labelledby="cron-dias-label" style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 6 }}>
+          {[1, 2, 3, 4, 5, 6, 7].map((n) => {
+            const on = daysPerWeek === n;
             return (
               <button
-                key={d.value}
+                key={n}
                 type="button"
-                aria-pressed={on}
-                onClick={() => toggleWeekday(d.value)}
+                role="radio"
+                aria-checked={on}
+                aria-label={plural(n, "dia por semana", "dias por semana")}
+                onClick={() => chooseDaysPerWeek(n)}
                 style={{
-                  padding: "11px 0",
+                  padding: "13px 0",
                   borderRadius: 12,
-                  fontSize: 13,
-                  fontWeight: 700,
+                  fontSize: 16,
+                  fontWeight: 800,
                   fontFamily: "inherit",
                   cursor: "pointer",
                   border: `1.5px solid ${on ? t.primary : t.border}`,
@@ -317,39 +406,29 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
                   color: on ? t.primary : t.textMuted,
                 }}
               >
-                {d.short}
+                {n}
               </button>
             );
           })}
         </div>
-        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
-          {[
-            ["Todos os dias", [0, 1, 2, 3, 4, 5, 6]],
-            ["Seg a sex", [1, 2, 3, 4, 5]],
-            ["Seg a sáb", [1, 2, 3, 4, 5, 6]],
-          ].map(([label, set]) => (
-            <button
-              key={label}
-              type="button"
-              onClick={() => {
-                setWeekdays(set);
-                setDaysEdit(null);
-              }}
-              style={{ fontSize: 12.5, fontWeight: 600, fontFamily: "inherit", padding: "6px 12px", borderRadius: 999, border: `1px solid ${t.border}`, background: "transparent", color: t.textMuted, cursor: "pointer" }}
-            >
-              {label}
-            </button>
-          ))}
+        <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 10, lineHeight: 1.45 }}>
+          Nós escolhemos os dias, espalhados pela semana: <b style={{ color: t.text }}>{weekdaysText(weekdays)}</b>.
         </div>
-        {!weekdays.length && <div style={{ fontSize: 12.5, color: t.red, marginTop: 8 }}>Escolha ao menos um dia da semana.</div>}
       </div>
 
-      {examOk && weekdays.length > 0 && (
+      <div style={{ ...card, marginTop: 12, padding: "6px 16px" }}>{renderReviewToggle()}</div>
+
+      {examOk && (
         <div style={{ ...card, marginTop: 12, background: t.primarySoft, borderColor: t.primary }}>
           <div style={{ fontSize: 22, fontWeight: 800, color: t.text }}>{plural(totalDays, "dia de estudo", "dias de estudo")}</div>
           <div style={{ fontSize: 13, color: t.textMuted, marginTop: 2 }}>
-            {plural(weekdays.length, "dia", "dias")} por semana ({weekdaysText(weekdays)})
+            {plural(daysPerWeek, "dia", "dias")} por semana ({weekdaysText(weekdays)})
           </div>
+          {locked > 0 && (
+            <div style={{ fontSize: 13, color: t.textMuted, marginTop: 8, lineHeight: 1.45 }}>
+              <b style={{ color: t.text }}>{plural(locked, "dia fica", "dias ficam")} travado{locked === 1 ? "" : "s"}</b> no fim para a revisão geral (10%). Esse tempo serve de dias extras caso o estudo atrase.
+            </div>
+          )}
           {totalDays > 0 && totalDays < themes.length * MIN_DAYS_PER_THEME && (
             <div style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 12.5, color: t.amber, lineHeight: 1.45 }}>
               <TriangleAlert size={16} style={{ flexShrink: 0, marginTop: 1 }} />
@@ -404,21 +483,28 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
     <>
       <h2 style={h2}>Quanto tempo para cada tema?</h2>
       <p style={sub}>
-        Dividimos os {plural(totalDays, "dia de estudo", "dias de estudo")} em proporção ao conteúdo de cada tema (questões e flashcards) e ao que você disse saber. Use − e + para ajustar: os dias que sobrarem viram a revisão geral, no fim.
+        {activeExam ? `Dividimos os dias de estudo pelo que ${activeExam} cobra em cada tema (${plural(examTotal, "questão", "questões")} no banco), junto com o tamanho do conteúdo e o que você disse saber.` : "Dividimos os dias de estudo em proporção ao conteúdo de cada tema (questões e flashcards) e ao que você disse saber."} Dentro de cada tema, 5% do tempo é para revisar e consolidar o próprio tema. Com − e + você passa dias de um tema para outro.
       </p>
       <div style={{ ...card, marginBottom: 12 }}>
         <div style={{ display: "flex", height: 14, borderRadius: 999, overflow: "hidden", background: t.surfaceAlt }} aria-hidden="true">
           {order.map((n) => (days[n] ? <div key={n} style={{ flex: days[n], background: colorOf[n], minWidth: 2 }} /> : null))}
-          {pool > 0 && <div style={{ flex: pool, background: t.border }} />}
+          {reviewTotal > 0 && <div style={{ flex: reviewTotal, background: t.textMuted }} />}
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 10, marginTop: 10, fontSize: 13, color: t.textMuted }}>
           <span>
             Temas: <b style={{ color: t.text }}>{plural(used, "dia", "dias")}</b>
           </span>
           <span>
-            Revisão geral: <b style={{ color: t.text }}>{plural(pool, "dia", "dias")}</b>
+            Revisão geral: <b style={{ color: t.text }}>{plural(reviewTotal, "dia", "dias")}</b>
           </span>
         </div>
+        <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 8, lineHeight: 1.45 }}>
+          {reviewLock
+            ? `${plural(locked, "dia", "dias")} travado${locked === 1 ? "" : "s"} (10%) para a revisão geral e servem de dias extras caso o estudo atrase.`
+            : "Sem reserva de revisão geral: todos os dias vão para os temas."}
+          {free > 0 ? ` Mais ${plural(free, "dia livre", "dias livres")}, tirado${free === 1 ? "" : "s"} dos temas, ${free === 1 ? "vai" : "vão"} para lá também, a menos que você os dê a outro tema com o +.` : ""}
+        </div>
+        <div style={{ borderTop: `1px solid ${t.border}`, marginTop: 10 }}>{renderReviewToggle()}</div>
         {daysEdit && (
           <button
             type="button"
@@ -444,6 +530,12 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
                   <div style={{ fontSize: 11.5, color: t.textMuted }}>
                     {plural(volumes[n].questions, "questão", "questões")} · {plural(volumes[n].flashcards, "flashcard", "flashcards")}
                   </div>
+                  {activeExam && (
+                    <div style={{ fontSize: 11.5, color: t.textMuted }}>
+                      {(examCounts[n] || 0) > 0 ? `${plural(examCounts[n], "questão", "questões")} em ${activeExam}` : `nenhuma questão em ${activeExam}: tempo mínimo`}
+                    </div>
+                  )}
+                  {themeReviewDays(d) > 0 && <div style={{ fontSize: 11.5, color: t.textMuted }}>inclui {plural(themeReviewDays(d), "dia", "dias")} de revisão do tema</div>}
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                   <StepButton label={`Menos um dia em ${n}`} disabled={d <= 1} onClick={() => bump(n, -1)}>
@@ -453,7 +545,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
                     {d}
                     <span style={{ fontSize: 11, fontWeight: 600, color: t.textMuted }}> d</span>
                   </div>
-                  <StepButton label={`Mais um dia em ${n}`} disabled={pool <= 0} onClick={() => bump(n, 1)}>
+                  <StepButton label={`Mais um dia em ${n}`} disabled={free <= 0} onClick={() => bump(n, 1)}>
                     <Plus size={16} />
                   </StepButton>
                 </div>
@@ -465,7 +557,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
           );
         })}
       </div>
-      {pool <= 0 && <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 10 }}>Todos os dias já estão em uso. Para dar mais dias a um tema, tire de outro com o −.</div>}
+      {free <= 0 && <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 10 }}>Para dar mais dias a um tema, tire de outro com o −. Os dias da revisão geral (10%) não podem ser usados.</div>}
     </>
   );
 
@@ -480,14 +572,21 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
         <>
           <div style={{ ...card, marginBottom: 12 }}>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-              <Stat label="PROVA" value={formatDay(examDate)} sub={`${examDate.slice(0, 4)} · faltam ${diffDays(today, examDate)} d`} />
+              <Stat label={activeExam ? `PROVA · ${activeExam.toUpperCase()}` : "PROVA"} value={formatDay(examDate)} sub={`${examDate.slice(0, 4)} · faltam ${diffDays(today, examDate)} d`} />
               <Stat label="DIAS DE ESTUDO" value={String(totalDays)} sub={`${weekdaysText(weekdays)}`} />
             </div>
             <div style={{ position: "relative", marginTop: 16 }}>
               <div style={{ display: "flex", height: 16, borderRadius: 999, overflow: "hidden", background: t.surfaceAlt }} aria-hidden="true">
-                {plan.map((b) => (
-                  <div key={b.tema + b.start} style={{ flex: b.days, background: b.kind === "revisao" ? t.textMuted : colorOf[b.tema], minWidth: 2 }} />
-                ))}
+                {plan.map((b) =>
+                  b.kind === "revisao" ? (
+                    <div key={b.tema + b.start} style={{ flex: b.days, background: t.textMuted, minWidth: 2 }} />
+                  ) : (
+                    <div key={b.tema + b.start} style={{ flex: b.days, display: "flex", minWidth: 2 }}>
+                      <div style={{ flex: b.contentDays, background: colorOf[b.tema] }} />
+                      {b.reviewDays > 0 && <div style={{ flex: b.reviewDays, background: colorOf[b.tema], opacity: 0.45 }} />}
+                    </div>
+                  )
+                )}
               </div>
               {elapsed > 0 && totalDays > 0 && (
                 <div
@@ -503,6 +602,9 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
             </div>
           </div>
 
+          <PlanCalendar plan={plan} colorOf={colorOf} today={today} startDate={startDate} examDate={examDate} weekdays={weekdays} />
+
+          <h3 style={{ fontSize: 15, fontWeight: 700, color: t.text, margin: "18px 0 10px" }}>Tema por tema</h3>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {plan.map((b, i) => {
               const color = b.kind === "revisao" ? t.textMuted : colorOf[b.tema];
@@ -524,14 +626,29 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack }) {
                       )}
                     </div>
                     <div style={{ fontSize: 13, color: t.textMuted, marginTop: 2 }}>
-                      {formatDay(b.start)} → {formatDay(b.end)} · {plural(b.days, "dia", "dias")} de estudo
+                      {formatDay(b.start)} → {formatDay(b.end)} · {plural(b.days, "dia", "dias")}
                     </div>
                     {b.kind === "tema" ? (
-                      <div style={{ fontSize: 12.5, color: t.text, marginTop: 6, lineHeight: 1.45 }}>
-                        ≈ {b.perDayQuestions} {b.perDayQuestions === 1 ? "questão" : "questões"} e {b.perDayFlashcards} {b.perDayFlashcards === 1 ? "flashcard" : "flashcards"} por dia de estudo
-                      </div>
+                      <>
+                        <div style={{ fontSize: 12.5, color: t.text, marginTop: 6, lineHeight: 1.45 }}>
+                          ≈ {b.perDayQuestions} {b.perDayQuestions === 1 ? "questão" : "questões"} e {b.perDayFlashcards} {b.perDayFlashcards === 1 ? "flashcard" : "flashcards"} por dia de estudo
+                        </div>
+                        {b.reviewDays > 0 ? (
+                          <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 3, lineHeight: 1.45 }}>
+                            Revisão do tema: {b.reviewStart === b.end ? formatDay(b.end) : `${formatDay(b.reviewStart)} → ${formatDay(b.end)}`} ({plural(b.reviewDays, "dia", "dias")})
+                          </div>
+                        ) : (
+                          b.days > 1 && (
+                            <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 3, lineHeight: 1.45 }}>Bloco curto: use o último dia para revisar o tema.</div>
+                          )
+                        )}
+                      </>
                     ) : (
-                      <div style={{ fontSize: 12.5, color: t.text, marginTop: 6, lineHeight: 1.45 }}>Revisar os temas em que você mais errou e fazer sessões com todos os temas.</div>
+                      <div style={{ fontSize: 12.5, color: t.text, marginTop: 6, lineHeight: 1.45 }}>
+                        {reviewLock
+                          ? "Revisão geral e dias extras (10% do tempo): se o estudo atrasar, use estes dias para recuperar. O que sobrar, use para revisar os temas em que mais errou e fazer sessões com todos os temas."
+                          : "Dias livres (você tirou de alguns temas): use para recuperar dias perdidos ou revisar os temas em que mais errou."}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -642,6 +759,159 @@ function Stat({ label, value, sub }) {
       <div style={{ fontSize: 11.5, fontWeight: 700, color: t.textMuted, letterSpacing: 0.3 }}>{label}</div>
       <div style={{ fontSize: 24, fontWeight: 800, color: t.text, lineHeight: 1.2 }}>{value}</div>
       <div style={{ fontSize: 12.5, color: t.textMuted }}>{sub}</div>
+    </div>
+  );
+}
+
+// Nome curto do tema para caber na célula do calendário: a primeira palavra com 4 letras ou mais, cortada em 6.
+const shortName = (name) => {
+  const words = name.split(/\s+/);
+  const w = words.find((x) => x.replace(/[.,]/g, "").length >= 4) || words[0];
+  return w.length > 6 ? `${w.slice(0, 5)}.` : w;
+};
+const WEEK_HEAD = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+
+// Calendário do plano: um mês por vez (começa no mês atual e vai até o mês da prova), com o tema de cada dia de estudo.
+// Cor cheia = conteúdo novo; listrado = revisão do próprio tema; cinza = revisão geral e dias extras.
+function PlanCalendar({ plan, colorOf, today, startDate, examDate, weekdays }) {
+  const t = useT();
+  const map = useMemo(() => planDayMap(plan), [plan]);
+  const minMonth = monthOf(startDate);
+  const maxMonth = monthOf(examDate);
+  const [month, setMonth] = useState(() => {
+    const m = monthOf(today);
+    return m < minMonth ? minMonth : m > maxMonth ? maxMonth : m;
+  });
+  const [selected, setSelected] = useState(null);
+  const cells = useMemo(() => monthGrid(month), [month]);
+  const inMonth = cells.filter(Boolean);
+  const shown = selected && inMonth.includes(selected) ? selected : inMonth.includes(today) ? today : inMonth.find((d) => map[d]) || inMonth[0];
+  const info = map[shown];
+  const colorFor = (item) => (item.kind === "revisao" ? t.textMuted : colorOf[item.tema]);
+  const legend = [];
+  for (const d of inMonth) {
+    const it = map[d];
+    if (it && !legend.some((l) => l.tema === it.tema)) legend.push({ tema: it.tema, color: colorFor(it), days: 0 });
+    if (it) legend.find((l) => l.tema === it.tema).days += 1;
+  }
+  const kindText = (item) =>
+    item.kind === "tema" ? "Conteúdo novo" : item.kind === "revisao-tema" ? "Revisão e consolidação do tema" : "Revisão geral e dias extras";
+
+  return (
+    <div style={{ background: t.surface, border: `1px solid ${t.border}`, borderRadius: 16, padding: 14, marginBottom: 6 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
+        <StepButton label="Mês anterior" disabled={month <= minMonth} onClick={() => setMonth(addMonths(month, -1))}>
+          <ChevronLeft size={18} />
+        </StepButton>
+        <div aria-live="polite" style={{ fontSize: 16, fontWeight: 800, color: t.text }}>
+          {monthLabel(month).replace(/^./, (c) => c.toUpperCase())}
+        </div>
+        <StepButton label="Próximo mês" disabled={month >= maxMonth} onClick={() => setMonth(addMonths(month, 1))}>
+          <ChevronRight size={18} />
+        </StepButton>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 4, marginBottom: 4 }} aria-hidden="true">
+        {WEEK_HEAD.map((w) => (
+          <div key={w} style={{ textAlign: "center", fontSize: 10.5, fontWeight: 700, color: t.textMuted }}>
+            {w}
+          </div>
+        ))}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 4 }}>
+        {cells.map((d, i) => {
+          if (!d) return <div key={`b${i}`} />;
+          const item = map[d];
+          const isToday = d === today;
+          const isExam = d === examDate;
+          const isShown = d === shown;
+          const color = item ? colorFor(item) : null;
+          const outside = d < startDate || d > examDate;
+          return (
+            <button
+              key={d}
+              type="button"
+              onClick={() => setSelected(d)}
+              aria-pressed={isShown}
+              aria-label={`${formatDay(d)}${item ? `, ${item.tema}, ${kindText(item)}` : isExam ? ", dia da prova" : ", sem estudo"}`}
+              style={{
+                position: "relative",
+                minHeight: 58,
+                minWidth: 0,
+                padding: "5px 2px 3px",
+                borderRadius: 10,
+                overflow: "hidden",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 2,
+                cursor: "pointer",
+                fontFamily: "inherit",
+                background: t.surfaceAlt,
+                border: `${isToday || isShown ? 2 : 1}px solid ${isToday ? t.primary : isShown ? t.text : t.border}`,
+                opacity: outside ? 0.4 : 1,
+              }}
+            >
+              {item && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      background: item.kind === "revisao-tema" ? `repeating-linear-gradient(135deg, ${color} 0 3px, transparent 3px 7px)` : color,
+                      opacity: item.kind === "tema" ? 0.3 : item.kind === "revisao-tema" ? 0.35 : 0.25,
+                    }}
+                  />
+                  <span aria-hidden="true" style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: color }} />
+                </>
+              )}
+              <span style={{ position: "relative", fontSize: 12.5, fontWeight: 800, color: item || isExam ? t.text : t.textMuted }}>{Number(d.slice(8))}</span>
+              {item && (
+                <span style={{ position: "relative", maxWidth: "100%", fontSize: 9.5, fontWeight: 700, lineHeight: 1.1, color: t.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {item.kind === "revisao" ? "Revisão" : shortName(item.tema)}
+                </span>
+              )}
+              {isExam && <span style={{ position: "relative", fontSize: 9.5, fontWeight: 800, color: t.red }}>Prova</span>}
+            </button>
+          );
+        })}
+      </div>
+
+      <div aria-live="polite" style={{ marginTop: 12, padding: "10px 12px", borderRadius: 12, background: t.surfaceAlt, border: `1px solid ${t.border}` }}>
+        <div style={{ fontSize: 12.5, fontWeight: 700, color: t.textMuted }}>{formatDayWeek(shown)}</div>
+        {info ? (
+          <>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+              <span style={{ width: 10, height: 10, borderRadius: 999, background: colorFor(info), flexShrink: 0 }} />
+              <span style={{ fontSize: 15, fontWeight: 800, color: t.text, overflowWrap: "anywhere" }}>{info.tema}</span>
+            </div>
+            <div style={{ fontSize: 13, color: t.textMuted, marginTop: 2 }}>{kindText(info)}</div>
+            {info.kind === "tema" && (
+              <div style={{ fontSize: 13, color: t.text, marginTop: 4 }}>
+                ≈ {info.block.perDayQuestions} {info.block.perDayQuestions === 1 ? "questão" : "questões"} e {info.block.perDayFlashcards} {info.block.perDayFlashcards === 1 ? "flashcard" : "flashcards"} hoje
+              </div>
+            )}
+          </>
+        ) : (
+          <div style={{ fontSize: 13.5, color: t.text, marginTop: 4, lineHeight: 1.45 }}>
+            {shown === examDate ? "Dia da prova." : shown < startDate ? "Antes do início do cronograma." : shown > examDate ? "Depois da prova." : `Dia sem estudo (você estuda ${weekdaysText(weekdays)}).`}
+          </div>
+        )}
+      </div>
+
+      {legend.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px", marginTop: 12 }}>
+          {legend.map((l) => (
+            <div key={l.tema} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: t.textMuted, minWidth: 0 }}>
+              <span style={{ width: 9, height: 9, borderRadius: 999, background: l.color, flexShrink: 0 }} />
+              <span style={{ color: t.text, fontWeight: 600 }}>{l.tema}</span>
+              <span>{l.days} d</span>
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ fontSize: 11.5, color: t.textMuted, marginTop: 10, lineHeight: 1.5 }}>Cor cheia: conteúdo novo · listrado: revisão do tema · cinza: revisão geral e dias extras.</div>
     </div>
   );
 }
