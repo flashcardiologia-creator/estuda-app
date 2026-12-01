@@ -5,6 +5,7 @@ import { Check, ChevronDown, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, 
 import { useT } from "@/components/theme/ThemeProvider";
 import { PrimaryButton, ScreenHeader, Toggle } from "@/components/ui/Primitives";
 import { ReorderList } from "@/components/ui/ReorderList";
+import { ScheduleCheckin, ScheduleCheckinList } from "@/components/screens/ScheduleCheckin";
 import { fetchFlashcardMeta } from "@/lib/data/flashcards";
 import { deriveFilterOptions, fetchAttemptSets, fetchOptionsWithAnswerKey, optionsAreAnnulled } from "@/lib/data/questions";
 import { isAnnulled, shuffle, todayStr } from "@/lib/util";
@@ -21,19 +22,23 @@ import {
   autoDays,
   breadthBonus,
   buildPlan,
+  checkinKey,
   clearSchedule,
   diffDays,
   formatDay,
   formatDayWeek,
   isDateStr,
+  isDone,
   knowledgeLabel,
   listStudyDays,
   loadSchedule,
   loadScheduleDraft,
   lockedReserve,
+  notFinished,
   monthGrid,
   monthLabel,
   monthOf,
+  pendingCheckins,
   pickByCoverage,
   planDayMap,
   reconcileOrder,
@@ -111,6 +116,9 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
   const [testSummary] = useState(fromTest);
   const [savedOk, setSavedOk] = useState(null);
   const [planTab, setPlanTab] = useState("calendario"); // seção aberta no cronograma pronto: calendário ou ordem dos temas
+  // Respostas à pergunta do último dia de cada tema ("sim", "nao" ou "+N") e quantos dias da reserva de revisão já foram usados.
+  const [checkins, setCheckins] = useState(() => (saved?.checkins && typeof saved.checkins === "object" ? saved.checkins : {}));
+  const [extraUsed, setExtraUsed] = useState(() => (Number.isInteger(saved?.extraUsed) && saved.extraUsed > 0 ? saved.extraUsed : 0));
 
   // O resultado da prova teste vale uma vez só: depois de aplicado nas barras, o EstudaApp pode esquecê-lo.
   useEffect(() => {
@@ -180,7 +188,8 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
   const order = useMemo(() => (customOrder ? reconcileOrder(customOrder, themes) : recommended), [customOrder, recommended, themes]);
 
   // 10% dos dias de estudo ficam travados para a revisão geral (e servem de dias extras caso o estudo atrase).
-  const locked = reviewLock ? lockedReserve(totalDays) : 0;
+  // Os dias extras que a pessoa usou ao dizer que não terminou um tema saem dessa reserva.
+  const locked = reviewLock ? Math.max(0, lockedReserve(totalDays) - extraUsed) : 0;
   const auto = useMemo(() => autoDays(themes, volumes, kn, totalDays, locked, examCounts), [themes, volumes, kn, totalDays, locked, examCounts]);
   // Ajuste manual vale enquanto couber nos dias dos temas (total menos a reserva travada).
   const days = useMemo(() => {
@@ -248,6 +257,8 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     order: customOrder, // null = a sugerida
     daysEdit: daysEdit ? days : null,
     startDate,
+    checkins,
+    extraUsed,
     savedAt: new Date().toISOString(),
   });
 
@@ -336,6 +347,8 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     setExams([]);
     setCustomOrder(null);
     setDaysEdit(null);
+    setCheckins({});
+    setExtraUsed(0);
     setStartDate(today);
     setSavedOk(null);
     setTestMsg("");
@@ -344,6 +357,8 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
 
   const edit = () => {
     setStartDate(today); // editar refaz o cronograma a partir de hoje
+    setCheckins({}); // o plano novo começa do zero: as respostas do plano antigo não valem mais
+    setExtraUsed(0);
     setStep(0);
   };
 
@@ -794,6 +809,52 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
 
   const elapsed = studyDays.filter((d) => d < today).length;
   const examPassed = isDateStr(examDate) && examDate <= today;
+
+  // Pergunta do último dia de cada tema: o primeiro cujo último dia já chegou e ainda não foi respondido.
+  const pendingList = !examPassed ? pendingCheckins(plan, checkins, today) : [];
+  const pending = pendingList[0] || null;
+  const [detailTema, setDetailTema] = useState(null); // vindo da lista de vários temas: o tema que a pessoa quer dar mais dias
+  const detail = pendingList.length > 1 ? pendingList.find((b) => b.tema === detailTema) || null : null;
+  const openBlock = pendingList.length === 1 ? pending : detail; // o tema da pergunta aberta (um só pendente, ou o escolhido na lista)
+  const doneThemes = plan.filter((b) => b.kind === "tema" && isDone(checkins, b.tema)).map((b) => b.tema);
+  const saveNow = (over) => setSavedOk(saveSchedule(userId, { ...snapshot(true), ...over }));
+  const answer = (b, value, over = {}) => {
+    const next = { ...checkins, [checkinKey(b)]: value };
+    setCheckins(next);
+    saveNow({ checkins: next, ...over });
+  };
+  // "Terminei" fica guardado pelo nome do tema: continua valendo mesmo que as datas do plano mudem depois.
+  const answerYes = (b) => {
+    const next = { ...checkins, [b.tema]: "sim" };
+    setCheckins(next);
+    saveNow({ checkins: next });
+  };
+  // Resposta da lista de vários temas: Sim fecha o tema; Não mantém o plano e a pergunta volta nos próximos dias.
+  const answerMany = (items) => {
+    const next = { ...checkins };
+    for (const { block, done } of items) next[done ? block.tema : checkinKey(block)] = done ? "sim" : `nao:${today}`;
+    setCheckins(next);
+    saveNow({ checkins: next });
+  };
+  const answerSkip = (b) => {
+    setDetailTema(null);
+    answer(b, `nao:${today}`); // ainda não terminou: o plano fica e a pergunta volta nos próximos dias
+  };
+  // Usar dias extras: primeiro os dias livres, depois a reserva travada de 10%.
+  const answerExtra = (b, n, nextDays) => {
+    setDetailTema(null);
+    const used = extraUsed + Math.max(0, n - Math.max(0, free));
+    setExtraUsed(used);
+    setDaysEdit(nextDays);
+    answer(b, `+${n}`, { extraUsed: used, daysEdit: nextDays });
+  };
+  // Remanejar: o tema ganha n dias e os temas que ainda faltam perdem n no total; a revisão geral não muda.
+  const answerShift = (b, n, nextDays) => {
+    setDetailTema(null);
+    setDaysEdit(nextDays);
+    answer(b, `+${n}`, { daysEdit: nextDays });
+  };
+
   const renderPlan = () => (
     <>
       <h2 style={h2}>Seu cronograma</h2>
@@ -801,6 +862,32 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
         <div style={{ ...card, color: t.textMuted, fontSize: 13.5, lineHeight: 1.5 }}>A data da prova deste cronograma já passou. Toque em &quot;Refazer do zero&quot; para montar um novo.</div>
       ) : (
         <>
+          {pendingList.length > 1 && (
+            <div hidden={!!detail}>
+              <ScheduleCheckinList blocks={pendingList} onConfirm={answerMany} onMoreDays={(b) => setDetailTema(b.tema)} />
+            </div>
+          )}
+          {openBlock && (
+            <ScheduleCheckin
+              key={`${checkinKey(openBlock)}${detail ? "-d" : ""}`}
+              block={openBlock}
+              again={notFinished(checkins[checkinKey(openBlock)])}
+              startAsking={!!detail}
+              onBack={() => setDetailTema(null)}
+              today={today}
+              plan={plan}
+              order={order}
+              days={days}
+              studyDays={studyDays}
+              volumes={volumes}
+              extraDays={reviewTotal}
+              doneThemes={doneThemes}
+              onYes={() => answerYes(openBlock)}
+              onSkip={() => answerSkip(openBlock)}
+              onExtra={(n, nextDays) => answerExtra(openBlock, n, nextDays)}
+              onShift={(n, nextDays) => answerShift(openBlock, n, nextDays)}
+            />
+          )}
           <div style={{ ...card, marginBottom: 12 }}>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
               <Stat label={manyExams ? "PRIMEIRA PROVA" : activeExams.length ? `PROVA · ${activeExams[0].toUpperCase()}` : "PROVA"} value={formatDay(examDate)} sub={`${examDate.slice(0, 4)} · faltam ${diffDays(today, examDate)} d`} />
@@ -879,8 +966,11 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {plan.map((b, i) => {
               const color = b.kind === "revisao" ? t.textMuted : colorOf[b.tema];
-              const now = b.start <= today && today <= b.end;
-              const past = b.end < today;
+              const answered = checkins[checkinKey(b)];
+              const finished = isDone(checkins, b.tema); // a pessoa disse que terminou o tema
+              const unfinished = notFinished(answered); // disse que ainda não terminou: continua valendo até dizer que sim
+              const now = b.start <= today && today <= b.end && !finished && !unfinished;
+              const past = (b.end < today && !unfinished) || finished;
               return (
                 <div key={b.tema + b.start} style={{ ...card, padding: "12px 14px", display: "flex", gap: 12, opacity: past ? 0.6 : 1, borderColor: now ? color : t.border }}>
                   <div style={{ width: 5, borderRadius: 999, background: color, flexShrink: 0 }} />
@@ -889,10 +979,10 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
                       <div style={{ fontSize: 15, fontWeight: 700, color: t.text, overflowWrap: "anywhere" }}>
                         {b.kind === "tema" ? `${i + 1}. ${b.tema}` : b.tema}
                       </div>
-                      {(now || past) && (
-                        <div style={{ fontSize: 11.5, fontWeight: 800, color: now ? color : t.textMuted, whiteSpace: "nowrap", display: "flex", alignItems: "center", gap: 3 }}>
+                      {(now || past || unfinished) && (
+                        <div style={{ fontSize: 11.5, fontWeight: 800, color: unfinished ? t.amber : now ? color : t.textMuted, whiteSpace: "nowrap", display: "flex", alignItems: "center", gap: 3 }}>
                           {past ? <Check size={13} /> : null}
-                          {now ? "Agora" : "Concluído"}
+                          {unfinished ? "Falta terminar" : now ? "Agora" : "Concluído"}
                         </div>
                       )}
                     </div>
