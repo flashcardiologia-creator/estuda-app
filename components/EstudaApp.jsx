@@ -191,6 +191,13 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
   // resultado por tema, que o Cronograma lê ao reabrir. Ela roda como uma sessão em Modo Prova, sem ficar em "Sessões antigas".
   const [scheduleTest, setScheduleTest] = useState(null);
   const [scheduleTestResult, setScheduleTestResult] = useState(null);
+  // Questões do dia, abertas pelo calendário do Cronograma: sessão comum (com a resposta na hora), sem ficar em "Sessões antigas".
+  // Sair no meio ou terminar volta para o Cronograma; o que foi respondido já conta no histórico da pessoa.
+  const [scheduleStudy, setScheduleStudy] = useState(null); // { ids, tema, day } enquanto as questões do dia estão abertas
+  // Questões do dia que a pessoa deixou no meio (Voltar): o calendário mostra "Continuar" nesse dia e a sessão volta como estava.
+  const [studySaved, setStudySaved] = useState(null);
+  // Dia cujas questões foram terminadas ({ tema, day }): o Cronograma lê ao reabrir, marca o dia como concluído e sugere adiantar o próximo.
+  const [scheduleStudyResult, setScheduleStudyResult] = useState(null);
   // Sessões antigas (últimas 10, guardadas no banco) e o registro da sessão em andamento.
   const [pastSessions, setPastSessions] = useState([]);
   const sessionRecordRef = useRef(null);
@@ -206,7 +213,9 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     ? { ...filters, modoProva: false, cronometro: false }
     : scheduleTest
       ? { ...filters, modoProva: true, cronometro: false, esconderTemas: true }
-      : filters;
+      : scheduleStudy
+        ? { ...filters, modoProva: false, cronometro: false, esconderTemas: false }
+        : filters;
 
   const [flashSession, setFlashSession] = useState(null);
 
@@ -739,6 +748,21 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     }
   };
 
+  // Abre as questões do dia do Cronograma com os ids escolhidos pela tela do Cronograma.
+  const startScheduleStudy = async (ids, meta = {}) => {
+    const byId = Object.fromEntries(allQuestions.map((q) => [q.id, q]));
+    const rows = ids.map((id) => byId[id]).filter(Boolean);
+    if (!rows.length) throw new Error("Não foi possível montar as questões do dia.");
+    setScheduleStudy({ ids: rows.map((q) => q.id), tema: meta.tema, day: meta.day });
+    setStudySaved(null);
+    try {
+      await beginSession(rows, { mostrarAntigas: false, cronometro: false }, false);
+    } catch (e) {
+      setScheduleStudy(null);
+      throw e;
+    }
+  };
+
   // Cria o registro da sessão no histórico (as 10 últimas ficam guardadas). Se não
   // der para guardar (ex.: SQL ainda não rodado), a sessão segue normal, só sem histórico.
   const startSessionRecord = (ids, newSession) => {
@@ -806,26 +830,38 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     setPastSessions((list) => list.filter((s) => s.id !== row.id));
   };
 
-  const continueQuestions = () => {
-    if (!savedSession) return;
-    sessionRecordRef.current = savedSession.recordId ?? null;
-    setSession(savedSession.session);
-    setSessionQuestionsById(savedSession.questionsById);
-    setSessionOptionsByQuestion(savedSession.optionsByQuestion);
+  const resumeSavedSession = (saved) => {
+    sessionRecordRef.current = saved.recordId ?? null;
+    setSession(saved.session);
+    setSessionQuestionsById(saved.questionsById);
+    setSessionOptionsByQuestion(saved.optionsByQuestion);
     setScreen("questions-session");
 
     // Se a pessoa saiu antes de o resto da sessão chegar, retoma o download do que ficou faltando.
-    const ids = savedSession.session.ids;
+    const ids = saved.session.ids;
     const wanted = new Set(ids);
     const run = {
       base: Object.fromEntries(allQuestions.filter((q) => wanted.has(q.id)).map((q) => [q.id, q])),
-      loaded: new Set(ids.filter((id) => savedSession.questionsById[id] && savedSession.optionsByQuestion[id])),
+      loaded: new Set(ids.filter((id) => saved.questionsById[id] && saved.optionsByQuestion[id])),
       pending: new Map(),
-      mostrarAntigas: !!savedSession.mostrarAntigas,
+      mostrarAntigas: !!saved.mostrarAntigas,
     };
     sessionLoadRef.current = run;
     const missing = ids.filter((id) => !run.loaded.has(id));
     if (missing.length) loadRestOfSession(run, missing);
+  };
+
+  const continueQuestions = () => {
+    if (!savedSession) return;
+    resumeSavedSession(savedSession);
+  };
+
+  // "Continuar" do calendário: volta para as questões do dia de onde a pessoa parou.
+  const continueScheduleStudy = () => {
+    if (!studySaved) return;
+    setScheduleStudy({ ids: studySaved.session.ids, tema: studySaved.tema, day: studySaved.day });
+    resumeSavedSession(studySaved);
+    setStudySaved(null);
   };
 
   // Abre uma questão sozinha, vinda do painel de dados. Não cria registro no histórico de sessões, não
@@ -857,11 +893,16 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
       leaveTempSession();
       return;
     }
-    if (scheduleTest) {
-      // Sair no meio da prova teste descarta a prova e volta para o Cronograma.
+    if (scheduleTest || scheduleStudy) {
+      // Sair no meio da prova teste descarta a prova e volta para o Cronograma. Nas questões do dia, a sessão fica guardada (com o que já
+      // foi respondido) para o "Continuar" do calendário.
+      if (scheduleStudy && session && (session.index > 0 || countAnswered(session) > 0)) {
+        setStudySaved({ tema: scheduleStudy.tema, day: scheduleStudy.day, session, questionsById: sessionQuestionsById, optionsByQuestion: sessionOptionsByQuestion });
+      }
       sessionLoadRef.current = null;
       setSession(null);
       setScheduleTest(null);
+      setScheduleStudy(null);
       setScreen("schedule");
       return;
     }
@@ -895,6 +936,10 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
       setSessionOptionsByQuestion(withKey);
     }
     sessionLoadRef.current = null;
+    if (scheduleStudy) {
+      setScheduleStudyResult({ tema: scheduleStudy.tema, day: scheduleStudy.day });
+      setStudySaved(null);
+    }
     if (scheduleTest) {
       // Prova teste: guarda o resultado por tema para o Cronograma preencher o conhecimento ao reabrir.
       const temaOf = Object.fromEntries(allQuestions.map((q) => [q.id, q.tema]));
@@ -1182,6 +1227,11 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
           allQuestions={allQuestions}
           onBack={() => setScreen("home")}
           onStartTest={startScheduleTest}
+          onStartStudy={startScheduleStudy}
+          resumeStudy={studySaved ? { tema: studySaved.tema, day: studySaved.day, answered: countAnswered(studySaved.session), total: studySaved.session.ids.length } : null}
+          onContinueStudy={continueScheduleStudy}
+          studyResult={scheduleStudyResult}
+          onStudyResultUsed={() => setScheduleStudyResult(null)}
           loadTexts={loadQuestionTexts}
           testResult={scheduleTestResult}
           onTestResultUsed={() => setScheduleTestResult(null)}
@@ -1279,11 +1329,12 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
           questionsById={sessionQuestionsById}
           optionsByQuestion={sessionOptionsByQuestion}
           filters={sessionFilters}
-          backLabel={scheduleTest ? "Voltar ao cronograma" : undefined}
+          backLabel={scheduleTest || scheduleStudy ? "Voltar ao cronograma" : undefined}
           onNavigate={(s) => {
             setSession(null);
-            if (scheduleTest) {
+            if (scheduleTest || scheduleStudy) {
               setScheduleTest(null);
+              setScheduleStudy(null);
               setScreen("schedule");
             } else {
               setScreen(s);
