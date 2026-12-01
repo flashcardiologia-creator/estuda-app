@@ -748,15 +748,42 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     }
   };
 
-  // Abre as questões do dia do Cronograma com os ids escolhidos pela tela do Cronograma.
-  const startScheduleStudy = async (ids, meta = {}) => {
+  // Abre as questões do dia (a parte de questões do dia do Cronograma, depois dos flashcards quando a pessoa faz flashcards).
+  const openStudyQuestions = async (study) => {
     const byId = Object.fromEntries(allQuestions.map((q) => [q.id, q]));
-    const rows = ids.map((id) => byId[id]).filter(Boolean);
-    if (!rows.length) throw new Error("Não foi possível montar as questões do dia.");
-    setScheduleStudy({ ids: rows.map((q) => q.id), tema: meta.tema, day: meta.day });
+    const rows = (study.ids || []).map((id) => byId[id]).filter(Boolean);
+    if (!rows.length) {
+      // Só havia flashcards hoje: o dia termina aqui.
+      setScheduleStudyResult({ tema: study.tema, day: study.day });
+      setScheduleStudy(null);
+      setScreen("schedule");
+      return;
+    }
+    setScheduleStudy({ ...study, ids: rows.map((q) => q.id), phase: "questions" });
+    await beginSession(rows, { mostrarAntigas: false, cronometro: false }, false);
+  };
+
+  // Abre o dia do Cronograma: com flashcards, começa por eles e, ao concluir, abre as questões; sem flashcards, vai direto às questões.
+  const startScheduleStudy = async (ids, meta = {}) => {
+    const study = { ids, tema: meta.tema, day: meta.day };
+    const cards = meta.flashCards || [];
+    if (!cards.length && !ids.some((id) => allQuestions.some((q) => q.id === id))) throw new Error("Não foi possível montar as questões do dia.");
     setStudySaved(null);
+    if (cards.length) {
+      setScheduleStudy({ ...study, phase: "flashcards" });
+      setFlashSession({
+        ids: cards.map((c) => c.id),
+        index: 0,
+        flipped: {},
+        viewed: {},
+        cardsById: Object.fromEntries(cards.map((c) => [c.id, c])),
+        fontSize: flashcardFontSize || "md",
+      });
+      setScreen("flashcards-session");
+      return;
+    }
     try {
-      await beginSession(rows, { mostrarAntigas: false, cronometro: false }, false);
+      await openStudyQuestions(study);
     } catch (e) {
       setScheduleStudy(null);
       throw e;
@@ -979,9 +1006,27 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     setScreen("flashcards-session");
   };
 
-  const finishFlashcards = () => {
+  const finishFlashcards = async () => {
+    if (scheduleStudy?.phase === "flashcards") {
+      // Flashcards do dia concluídos: abre as questões do dia (o flashcard fica na tela até elas chegarem).
+      try {
+        await openStudyQuestions(scheduleStudy);
+      } catch {
+        setScheduleStudy(null);
+        setScreen("schedule");
+      }
+      setFlashSession(null);
+      return;
+    }
     setFlashSession(null);
     setScreen("home");
+  };
+
+  // Voltar dos flashcards do dia: descarta e volta para o Cronograma (o que já foi visto fica no histórico).
+  const backFromStudyFlashcards = () => {
+    setFlashSession(null);
+    setScheduleStudy(null);
+    setScreen("schedule");
   };
 
   // Recarrega as contagens por tema/favoritos (depois de criar, mandar para a lixeira ou restaurar).
@@ -1366,7 +1411,7 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
           userId={userId}
           session={flashSession}
           setSession={setFlashSession}
-          onNavigate={setScreen}
+          onNavigate={(s) => (scheduleStudy?.phase === "flashcards" ? backFromStudyFlashcards() : setScreen(s))}
           onFinish={finishFlashcards}
           onView={viewFlashcard}
           onTrash={trashCurrentFlashcard}
