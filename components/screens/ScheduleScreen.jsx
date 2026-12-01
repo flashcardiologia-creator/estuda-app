@@ -172,20 +172,6 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     return c;
   }, [allQuestions]);
 
-  // Só temas que têm questões no banco (tema só de flashcards não entra no cronograma), sem "Outros Temas".
-  const themes = useMemo(() => Object.keys(questionCounts).filter((n) => questionCounts[n] > 0).sort((a, b) => a.localeCompare(b)), [questionCounts]);
-
-  const volumes = useMemo(
-    () => Object.fromEntries(themes.map((n) => [n, { questions: questionCounts[n] || 0, flashcards: flashCounts?.[n] || 0 }])),
-    [themes, questionCounts, flashCounts]
-  );
-  const kn = useMemo(() => Object.fromEntries(themes.map((n) => [n, knowledge[n] ?? DEFAULT_KNOWLEDGE])), [themes, knowledge]);
-  // Uma cor por tema, fixa (não muda quando a ordem muda).
-  const colorOf = useMemo(
-    () => Object.fromEntries(themes.map((n, i) => [n, `hsl(${(Math.round((i * 360) / Math.max(themes.length, 1)) + 255) % 360} ${dark ? 62 : 58}% ${dark ? 63 : 46}%)`])),
-    [themes, dark]
-  );
-
   // Provas do banco de questões (uma opção para cada instituição que tem questões) e a incidência de cada tema na prova escolhida.
   const examOptions = useMemo(() => {
     const present = new Set(allQuestions.map((q) => q.instituicao).filter(Boolean));
@@ -203,6 +189,28 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     }
     return c;
   }, [activeExams, allQuestions]);
+
+    // Entram só os temas que têm questões para fazer: no banco (tema só de flashcards não entra), sem "Outros Temas" e, com prova escolhida e
+  // "não" a outras provas, só os temas que aparecem nessa(s) prova(s). Tema sem questões não ganha dia no cronograma.
+  const themes = useMemo(
+    () =>
+      Object.keys(questionCounts)
+        .filter((n) => questionCounts[n] > 0 && (!examCounts || otherExams || (examCounts[n] || 0) > 0))
+        .sort((a, b) => a.localeCompare(b)),
+    [questionCounts, examCounts, otherExams]
+  );
+
+  const volumes = useMemo(
+    () => Object.fromEntries(themes.map((n) => [n, { questions: questionCounts[n] || 0, flashcards: flashCounts?.[n] || 0 }])),
+    [themes, questionCounts, flashCounts]
+  );
+  const kn = useMemo(() => Object.fromEntries(themes.map((n) => [n, knowledge[n] ?? DEFAULT_KNOWLEDGE])), [themes, knowledge]);
+  // Uma cor por tema, fixa (não muda quando a ordem muda).
+  const colorOf = useMemo(
+    () => Object.fromEntries(themes.map((n, i) => [n, `hsl(${(Math.round((i * 360) / Math.max(themes.length, 1)) + 255) % 360} ${dark ? 62 : 58}% ${dark ? 63 : 46}%)`])),
+    [themes, dark]
+  );
+
   const examTotal = examCounts ? themes.reduce((sum, n) => sum + (examCounts[n] || 0), 0) : 0;
   const manyExams = activeExams.length > 1;
   const examLabel = activeExams.length > 1 ? `${activeExams.slice(0, -1).join(", ")} e ${activeExams[activeExams.length - 1]}` : activeExams[0] || "";
@@ -368,9 +376,11 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     setTestMsg("");
     try {
       const byTheme = {};
+      // Com prova escolhida e "não" a outras provas (ao editar o cronograma), a prova teste usa só as questões dela.
+      const onlyExams = activeExams.length > 0 && !otherExams;
       for (const q of allQuestions) {
         const n = studyTheme(q.tema);
-        if (n) (byTheme[n] ||= []).push(q.id);
+        if (n && (!onlyExams || activeExams.includes(q.instituicao))) (byTheme[n] ||= []).push(q.id);
       }
       const bankCounts = Object.fromEntries(themes.map((n) => [n, byTheme[n]?.length || 0]));
       const counts = testAllocation(themes, bankCounts, examCounts, testSize);
@@ -1229,7 +1239,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
                     {b.kind === "tema" ? (
                       <>
                         <div style={{ fontSize: 12.5, color: t.text, marginTop: 6, lineHeight: 1.45 }}>
-                          ≈ {b.perDayQuestions} {b.perDayQuestions === 1 ? "questão" : "questões"}
+                          ≈ {plural(b.perDayQuestions, "questão", "questões")}
                           {flashcardsOn ? ` e ${plural(b.perDayFlashcards, "flashcard", "flashcards")}` : ""} por dia de estudo
                         </div>
                         {b.reviewDays > 0 ? (
@@ -1561,7 +1571,7 @@ function PlanCalendar({ plan, colorOf, today, startDate, examDate, weekdays, onS
             <div style={{ fontSize: 13, color: t.textMuted, marginTop: 2 }}>{kindText(info)}</div>
             {info.kind === "tema" && (
               <div style={{ fontSize: 13, color: t.text, marginTop: 4 }}>
-                ≈ {info.block.perDayQuestions} {info.block.perDayQuestions === 1 ? "questão" : "questões"}
+                ≈ {plural(info.block.perDayQuestions, "questão", "questões")}
                 {flashcardsOn ? ` e ${plural(info.block.perDayFlashcards, "flashcard", "flashcards")}` : ""} hoje
               </div>
             )}
