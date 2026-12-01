@@ -31,6 +31,7 @@ import {
   diffDays,
   formatDay,
   formatDayWeek,
+  freezePlan,
   isDateStr,
   isDone,
   knowledgeLabel,
@@ -117,6 +118,12 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
   const [daysEdit, setDaysEdit] = useState(fromTest ? null : saved?.daysEdit || null); // null = distribuição automática
   // Um rascunho (cronograma ainda não gerado) começa hoje; um cronograma pronto mantém o dia em que foi gerado.
   const [startDate, setStartDate] = useState(saved?.done && isDateStr(saved?.startDate) ? saved.startDate : today);
+  // Ao editar o cronograma, o que já passou fica guardado aqui (blocos congelados), junto com os temas já concluídos e os dias que cada tema
+  // em andamento já estudou; o plano a partir de segmentStart (o dia da edição) refaz só o que ainda falta.
+  const [history, setHistory] = useState(() => (Array.isArray(saved?.history) ? saved.history : []));
+  const [frozenThemes, setFrozenThemes] = useState(() => (Array.isArray(saved?.frozenThemes) ? saved.frozenThemes : []));
+  const [credit, setCredit] = useState(() => (saved?.credit && typeof saved.credit === "object" ? saved.credit : {}));
+  const [segmentStart, setSegmentStart] = useState(() => (isDateStr(saved?.segmentStart) ? saved.segmentStart : null));
   const [flashCounts, setFlashCounts] = useState(null); // null = ainda carregando
   // Prova teste: tamanho escolhido, se está montando, mensagem de erro e o resultado da última prova (ao voltar dela).
   const [testSize, setTestSize] = useState(TEST_RECOMMENDED);
@@ -192,13 +199,15 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
 
     // Entram só os temas que têm questões para fazer: no banco (tema só de flashcards não entra), sem "Outros Temas" e, com prova escolhida e
   // "não" a outras provas, só os temas que aparecem nessa(s) prova(s). Tema sem questões não ganha dia no cronograma.
-  const themes = useMemo(
+  const allThemes = useMemo(
     () =>
       Object.keys(questionCounts)
         .filter((n) => questionCounts[n] > 0 && (!examCounts || otherExams || (examCounts[n] || 0) > 0))
         .sort((a, b) => a.localeCompare(b)),
     [questionCounts, examCounts, otherExams]
   );
+  // Temas que ainda entram no plano: os já concluídos (antes de uma edição) ficam só no histórico.
+  const themes = useMemo(() => allThemes.filter((n) => !frozenThemes.includes(n)), [allThemes, frozenThemes]);
 
   const volumes = useMemo(
     () => Object.fromEntries(themes.map((n) => [n, { questions: questionCounts[n] || 0, flashcards: flashCounts?.[n] || 0 }])),
@@ -207,16 +216,20 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
   const kn = useMemo(() => Object.fromEntries(themes.map((n) => [n, knowledge[n] ?? DEFAULT_KNOWLEDGE])), [themes, knowledge]);
   // Uma cor por tema, fixa (não muda quando a ordem muda).
   const colorOf = useMemo(
-    () => Object.fromEntries(themes.map((n, i) => [n, `hsl(${(Math.round((i * 360) / Math.max(themes.length, 1)) + 255) % 360} ${dark ? 62 : 58}% ${dark ? 63 : 46}%)`])),
-    [themes, dark]
+    () => Object.fromEntries(allThemes.map((n, i) => [n, `hsl(${(Math.round((i * 360) / Math.max(allThemes.length, 1)) + 255) % 360} ${dark ? 62 : 58}% ${dark ? 63 : 46}%)`])),
+    [allThemes, dark]
   );
 
   const examTotal = examCounts ? themes.reduce((sum, n) => sum + (examCounts[n] || 0), 0) : 0;
   const manyExams = activeExams.length > 1;
   const examLabel = activeExams.length > 1 ? `${activeExams.slice(0, -1).join(", ")} e ${activeExams[activeExams.length - 1]}` : activeExams[0] || "";
 
-  const studyDays = useMemo(() => listStudyDays(startDate, examDate, weekdays), [startDate, examDate, weekdays]);
+  // Dias de estudo que ainda faltam (do dia da edição, ou do começo do plano, até a véspera da prova) e todos os dias do plano (com o histórico).
+  const restStart = history.length && segmentStart ? segmentStart : startDate;
+  const studyDays = useMemo(() => listStudyDays(restStart, examDate, weekdays), [restStart, examDate, weekdays]);
   const totalDays = studyDays.length;
+  const allStudyDays = useMemo(() => [...history.flatMap((b) => b.dates), ...studyDays], [history, studyDays]);
+  const allTotal = allStudyDays.length;
   const recommended = useMemo(() => recommendOrder(themes, volumes, kn, examCounts), [themes, volumes, kn, examCounts]);
   const order = useMemo(() => (customOrder ? reconcileOrder(customOrder, themes) : recommended), [customOrder, recommended, themes]);
 
@@ -235,16 +248,19 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
   const need = useMemo(() => ({ perDay: questionsPerDay, pool: Object.fromEntries(themes.map((n) => [n, planVolumes[n]?.questions || 0])) }), [themes, planVolumes, questionsPerDay]);
   const auto = useMemo(() => autoDays(themes, volumes, kn, totalDays, locked, examCounts, need), [themes, volumes, kn, totalDays, locked, examCounts, need]);
   // Ajuste manual vale enquanto couber nos dias dos temas (total menos a reserva travada).
+  // Tema em andamento antes da edição: os dias que ele já estudou descontam dos que ele recebe agora (no mínimo 1).
+  const autoAdj = useMemo(() => Object.fromEntries(themes.map((n) => [n, credit[n] ? Math.max(1, (auto[n] || 0) - credit[n]) : auto[n]])), [themes, auto, credit]);
   const days = useMemo(() => {
-    if (!daysEdit) return auto;
-    const merged = Object.fromEntries(themes.map((n) => [n, daysEdit[n] ?? auto[n]]));
-    return Object.values(merged).reduce((a, b) => a + b, 0) <= totalDays - locked ? merged : auto;
-  }, [daysEdit, auto, themes, totalDays, locked]);
+    if (!daysEdit) return autoAdj;
+    const merged = Object.fromEntries(themes.map((n) => [n, daysEdit[n] ?? autoAdj[n]]));
+    return Object.values(merged).reduce((a, b) => a + b, 0) <= totalDays - locked ? merged : autoAdj;
+  }, [daysEdit, autoAdj, themes, totalDays, locked]);
   const used = themes.reduce((sum, n) => sum + (days[n] || 0), 0);
   // Dias que a pessoa tirou de um tema e ainda não deu a outro: vão para a revisão geral, junto com a reserva travada.
   const free = totalDays - locked - used;
   const reviewTotal = locked + free;
-  const plan = useMemo(() => buildPlan({ order, days, studyDays, volumes: planVolumes, maxPerDay: questionsPerDay, maxFlashPerDay: flashcardsOn ? flashcardsPerDay : 0 }), [order, days, studyDays, planVolumes, questionsPerDay, flashcardsOn, flashcardsPerDay]);
+  const restPlan = useMemo(() => buildPlan({ order, days, studyDays, volumes: planVolumes, maxPerDay: questionsPerDay, maxFlashPerDay: flashcardsOn ? flashcardsPerDay : 0 }), [order, days, studyDays, planVolumes, questionsPerDay, flashcardsOn, flashcardsPerDay]);
+  const plan = useMemo(() => [...history, ...restPlan], [history, restPlan]);
 
   const daysToExam = isDateStr(examDate) ? diffDays(today, examDate) : null;
   const examOk = daysToExam !== null && daysToExam > 0;
@@ -307,6 +323,10 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     startDate,
     checkins,
     extraUsed,
+    history,
+    frozenThemes,
+    credit,
+    segmentStart,
     savedAt: new Date().toISOString(),
   });
 
@@ -466,15 +486,26 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     setStudyDone({});
     setExtraUsed(0);
     setStartDate(today);
+    setHistory([]);
+    setFrozenThemes([]);
+    setCredit({});
+    setSegmentStart(null);
     setSavedOk(null);
     setTestMsg("");
     setStep(0);
   };
 
+  // Editar: o que já passou (antes de hoje) fica como está e continua contando; a partir de hoje o plano refaz só o que ainda falta, com o
+  // que a pessoa mudar. Temas já concluídos não voltam; o tema em andamento continua, descontando os dias que já estudou.
   const edit = () => {
-    setStartDate(today); // editar refaz o cronograma a partir de hoje
-    setCheckins({}); // o plano novo começa do zero: as respostas do plano antigo não valem mais
-    setStudyDone({});
+    const f = freezePlan(plan, today, checkins);
+    setHistory(f.blocks);
+    setFrozenThemes((cur) => [...new Set([...cur, ...f.done])]);
+    setCredit(f.credit);
+    setSegmentStart(today);
+    // "Ainda não terminei" vale só para o bloco que já passou: o tema volta ao plano como um bloco novo.
+    setCheckins((c) => Object.fromEntries(Object.entries(c).filter(([, v]) => !notFinished(v))));
+    setDaysEdit(null);
     setExtraUsed(0);
     setStep(0);
   };
@@ -1035,9 +1066,9 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     </>
   );
 
-  const elapsed = studyDays.filter((d) => d < today).length;
+  const elapsed = allStudyDays.filter((d) => d < today).length;
   // Onde a pessoa está na barra: no meio do dia de hoje (se hoje é dia de estudo) ou no fim dos dias já feitos; no começo, a barra fica no começo.
-  const progress = totalDays > 0 ? Math.min(100, ((elapsed + (studyDays.includes(today) ? 0.5 : 0)) / totalDays) * 100) : 0;
+  const progress = allTotal > 0 ? Math.min(100, ((elapsed + (allStudyDays.includes(today) ? 0.5 : 0)) / allTotal) * 100) : 0;
   const examPassed = isDateStr(examDate) && examDate <= today;
 
   // Pergunta do último dia de cada tema: o primeiro cujo último dia já chegou e ainda não foi respondido.
@@ -1128,7 +1159,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
           <div style={{ ...card, marginBottom: 12 }}>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
               <Stat label={manyExams ? "PRIMEIRA PROVA" : activeExams.length ? `PROVA · ${activeExams[0].toUpperCase()}` : "PROVA"} value={`${formatDay(examDate)}/${examDate.slice(2, 4)}`} />
-              <Stat label="DIAS DE ESTUDO" value={String(totalDays)} sub={weekdaysText(weekdays)} inline />
+              <Stat label="DIAS DE ESTUDO" value={String(allTotal)} sub={weekdaysText(weekdays)} inline />
             </div>
             <div style={{ position: "relative", marginTop: 16 }}>
               <div style={{ display: "flex", height: 16, borderRadius: 999, overflow: "hidden", background: t.surfaceAlt }} aria-hidden="true">
@@ -1143,7 +1174,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
                   )
                 )}
               </div>
-              {totalDays > 0 && (
+              {allTotal > 0 && (
                 <div
                   aria-hidden="true"
                   data-testid="cron-progresso"
@@ -1161,9 +1192,9 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
               )}
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: t.textMuted, marginTop: 6 }}>
-              <span>{formatDay(studyDays[0] || startDate)}</span>
-              <span>{elapsed > 0 ? `Hoje: dia ${Math.min(elapsed + 1, totalDays)} de ${totalDays}` : "Começa hoje"}</span>
-              <span>{formatDay(studyDays[studyDays.length - 1] || examDate)}</span>
+              <span>{formatDay(allStudyDays[0] || startDate)}</span>
+              <span>{elapsed > 0 ? `Hoje: dia ${Math.min(elapsed + 1, allTotal)} de ${allTotal}` : "Começa hoje"}</span>
+              <span>{formatDay(allStudyDays[allStudyDays.length - 1] || examDate)}</span>
             </div>
           </div>
 
@@ -1280,7 +1311,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
       {confirm === "editar" && (
         <ConfirmDialog
           title="Editar o cronograma?"
-          text="O plano será refeito a partir de hoje. Os dias concluídos e as respostas de “terminou o tema?” deste plano serão apagados."
+          text="O que já passou fica como está e continua contando. A partir de hoje, o plano refaz só o que ainda falta, com o que você mudar."
           confirmLabel="Editar"
           onCancel={closeConfirm}
           onConfirm={() => {
@@ -1471,6 +1502,8 @@ function PlanCalendar({ plan, colorOf, today, startDate, examDate, weekdays, onS
   // Dias de estudo em ordem, para achar o próximo dia que ainda não foi feito (sugestão de adiantar).
   const sortedDays = useMemo(() => Object.keys(map).sort(), [map]);
   const nextTodo = (d) => sortedDays.find((x) => x > d && map[x].kind !== "revisao" && !studyDone[x]) || null;
+  // Tema com todos os dias de conteúdo feitos (o previsto para ele está completo): sobram só os dias até a revisão, para fazer extras.
+  const themeComplete = (block) => block.kind === "tema" && block.contentDays > 0 && block.dates.slice(0, block.contentDays).every((d) => studyDone[d]);
   const inMonth = cells.filter(Boolean);
   const shown = selected && inMonth.includes(selected) ? selected : inMonth.includes(today) ? today : inMonth.find((d) => map[d]) || inMonth[0];
   const info = map[shown];
@@ -1586,6 +1619,14 @@ function PlanCalendar({ plan, colorOf, today, startDate, examDate, weekdays, onS
                     <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 800, color: t.green }}>
                       <Check size={16} /> Questões do dia concluídas
                     </div>
+                    {/* Todos os dias de conteúdo do tema já foram feitos: nos dias que restam (de hoje em diante) dá para fazer mais, como extra. */}
+                    {info.kind === "tema" && shown >= today && themeComplete(info.block) && (
+                      <div style={{ marginTop: 10 }}>
+                        <PrimaryButton full variant="ghost" disabled={studyBusy} onClick={() => onStudy(info, shown)}>
+                          {studyBusy ? "Montando…" : flashcardsOn ? "Fazer questões e flashcards extras" : "Fazer questões extras"}
+                        </PrimaryButton>
+                      </div>
+                    )}
                     {nextTodo(shown) && (
                       <div style={{ marginTop: 10 }}>
                         <div style={{ fontSize: 13, color: t.textMuted, marginBottom: 6 }}>Quer adiantar o próximo dia?</div>
@@ -1609,9 +1650,32 @@ function PlanCalendar({ plan, colorOf, today, startDate, examDate, weekdays, onS
             )}
           </>
         ) : (
-          <div style={{ fontSize: 13.5, color: t.text, marginTop: 4, lineHeight: 1.45 }}>
-            {shown === examDate ? "Dia da prova." : shown < startDate ? "Antes do início do cronograma." : shown > examDate ? "Depois da prova." : `Dia sem estudo (você estuda ${weekdaysText(weekdays)}).`}
-          </div>
+          <>
+            <div style={{ fontSize: 13.5, color: t.text, marginTop: 4, lineHeight: 1.45 }}>
+              {shown === examDate
+                ? "Dia da prova."
+                : shown < startDate
+                  ? "Antes do início do cronograma."
+                  : shown > examDate
+                    ? "Depois da prova."
+                    : shown >= today
+                      ? "Dia sem estudo, mas você pode adiantar os próximos dias!"
+                      : "Dia sem estudo."}
+            </div>
+            {/* Dia de folga de hoje em diante: o próximo dia de estudo ainda não feito pode ser adiantado daqui. */}
+            {onStudy && shown >= today && shown >= startDate && shown < examDate && nextTodo(shown) && (
+              <div style={{ marginTop: 10 }}>
+                <PrimaryButton full variant="ghost" disabled={studyBusy} onClick={() => onStudy(map[nextTodo(shown)], nextTodo(shown))}>
+                  {studyBusy ? "Montando…" : `Adiantar ${map[nextTodo(shown)].tema} (${formatDayWeek(nextTodo(shown)).replace(/ \d{4}$/, "")})`}
+                </PrimaryButton>
+                {studyMsg && (
+                  <div role="alert" style={{ fontSize: 12.5, color: t.textMuted, marginTop: 8, lineHeight: 1.45 }}>
+                    {studyMsg}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
