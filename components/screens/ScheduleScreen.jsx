@@ -497,8 +497,8 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     <Toggle
       checked={reviewLock}
       onChange={toggleReviewLock}
-      label="Reservar 10% dos dias para revisão geral"
-      sub={reviewLock ? "Ficam travados no fim e servem de dias extras caso o estudo atrase." : "Sem reserva: todos os dias vão para os temas e não sobram dias extras no fim."}
+      label="Reservar 10% dos dias para revisão"
+      sub={reviewLock ? "E dias extras em caso de atraso." : "Sem reserva: todos os dias vão para os temas."}
     />
   );
 
@@ -715,7 +715,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     <>
       <h2 style={h2}>Quanto tempo para cada tema?</h2>
       <p style={sub}>
-        {activeExams.length ? `Dividimos os dias de estudo pelo que ${examLabel} ${manyExams ? "cobram" : "cobra"} em cada tema (${plural(examTotal, "questão", "questões")} no banco), junto com o tamanho do conteúdo e o que você disse saber.` : "Dividimos os dias de estudo em proporção ao conteúdo de cada tema (questões e flashcards) e ao que você disse saber."} Quanto mais você sabe de um tema, menos dias ele recebe (de 100% a 50% dos dias dele), e o que sobra vira dias extras no fim. Dentro de cada tema, 5% do tempo é para revisar e consolidar o próprio tema. Com − e + você passa dias de um tema para outro.
+        {activeExams.length ? `Dividimos os dias de estudo pelo que ${examLabel} ${manyExams ? "cobram" : "cobra"} em cada tema (${plural(examTotal, "questão", "questões")} no banco), junto com o tamanho do conteúdo e o que você disse saber.` : "Dividimos os dias de estudo em proporção ao conteúdo de cada tema (questões e flashcards) e ao que você disse saber."}
       </p>
       <div style={{ ...card, marginBottom: 12 }}>
         <div style={{ display: "flex", height: 14, borderRadius: 999, overflow: "hidden", background: t.surfaceAlt }} aria-hidden="true">
@@ -724,18 +724,17 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 10, marginTop: 10, fontSize: 13, color: t.textMuted }}>
           <span>
-            Temas: <b style={{ color: t.text }}>{plural(used, "dia", "dias")}</b>
+            Estudos: <b style={{ color: t.text }}>{plural(used, "dia", "dias")}</b>
           </span>
           <span>
             Revisão geral: <b style={{ color: t.text }}>{plural(reviewTotal, "dia", "dias")}</b>
           </span>
         </div>
-        <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 8, lineHeight: 1.45 }}>
-          {reviewLock
-            ? `${plural(locked, "dia", "dias")} travado${locked === 1 ? "" : "s"} (10%) para a revisão geral e servem de dias extras caso o estudo atrase.`
-            : "Sem reserva de revisão geral: todos os dias vão para os temas."}
-          {free > 0 ? ` Mais ${plural(free, "dia livre", "dias livres")} (do que você já sabe ou do que tirou de um tema) ${free === 1 ? "vai" : "vão"} para lá também, a menos que você ${free === 1 ? "o" : "os"} dê a outro tema com o +.` : ""}
-        </div>
+        {free > 0 && (
+          <div style={{ fontSize: 12.5, color: t.textMuted, marginTop: 8, lineHeight: 1.45 }}>
+            {`${plural(free, "dia livre", "dias livres")} (do que você já sabe ou do que tirou de um tema) ${free === 1 ? "vai" : "vão"} para a revisão geral, a menos que você ${free === 1 ? "o" : "os"} dê a outro tema com o +.`}
+          </div>
+        )}
         <div style={{ borderTop: `1px solid ${t.border}`, marginTop: 10 }}>{renderReviewToggle()}</div>
         {daysEdit && (
           <button
