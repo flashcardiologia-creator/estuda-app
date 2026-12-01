@@ -14,7 +14,6 @@ import {
   DEFAULT_DAYS_PER_WEEK,
   DEFAULT_KNOWLEDGE,
   FLASHCARDS_PER_DAY,
-  MIN_DAYS_PER_THEME,
   QUESTIONS_PER_DAY,
   TEST_MIN_PER_QUESTION,
   TEST_RECOMMENDED,
@@ -39,6 +38,7 @@ import {
   loadSchedule,
   loadScheduleDraft,
   lockedReserve,
+  minDaysRequired,
   notFinished,
   monthGrid,
   monthLabel,
@@ -53,6 +53,7 @@ import {
   saveSchedule,
   saveScheduleDraft,
   studyQuestions,
+  studyTheme,
   termsOf,
   testAllocation,
   themeReviewDays,
@@ -164,14 +165,15 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
 
   const questionCounts = useMemo(() => {
     const c = {};
-    for (const q of allQuestions) if (q.tema) c[q.tema] = (c[q.tema] || 0) + 1;
+    for (const q of allQuestions) {
+      const n = studyTheme(q.tema);
+      if (n) c[n] = (c[n] || 0) + 1;
+    }
     return c;
   }, [allQuestions]);
 
-  const themes = useMemo(() => {
-    const names = new Set([...Object.keys(questionCounts), ...Object.keys(flashCounts || {})]);
-    return [...names].filter((n) => (questionCounts[n] || 0) + (flashCounts?.[n] || 0) > 0).sort((a, b) => a.localeCompare(b));
-  }, [questionCounts, flashCounts]);
+  // Só temas que têm questões no banco (tema só de flashcards não entra no cronograma), sem "Outros Temas".
+  const themes = useMemo(() => Object.keys(questionCounts).filter((n) => questionCounts[n] > 0).sort((a, b) => a.localeCompare(b)), [questionCounts]);
 
   const volumes = useMemo(
     () => Object.fromEntries(themes.map((n) => [n, { questions: questionCounts[n] || 0, flashcards: flashCounts?.[n] || 0 }])),
@@ -195,7 +197,10 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
   const examCounts = useMemo(() => {
     if (!activeExams.length) return null;
     const c = {};
-    for (const q of allQuestions) if (q.tema && activeExams.includes(q.instituicao)) c[q.tema] = (c[q.tema] || 0) + 1;
+    for (const q of allQuestions) {
+      const n = studyTheme(q.tema);
+      if (n && activeExams.includes(q.instituicao)) c[n] = (c[n] || 0) + 1;
+    }
     return c;
   }, [activeExams, allQuestions]);
   const examTotal = examCounts ? themes.reduce((sum, n) => sum + (examCounts[n] || 0), 0) : 0;
@@ -213,7 +218,14 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
   const reserveChoice = reserveIsOptional(totalDays);
   const reserveOn = reserveChoice ? reviewLock : true;
   const locked = reserveOn ? Math.max(0, lockedReserve(totalDays) - extraUsed) : 0;
-  const auto = useMemo(() => autoDays(themes, volumes, kn, totalDays, locked, examCounts), [themes, volumes, kn, totalDays, locked, examCounts]);
+  // Questões por dia: as da prova escolhida (mais uma parte de outras provas, se a pessoa quiser); os dias de cada tema seguem o conteúdo todo, com mínimo menor nos temas que cabem em um dia.
+  const planVolumes = useMemo(() => {
+    if (!examCounts) return volumes;
+    return Object.fromEntries(themes.map((n) => [n, { ...volumes[n], questions: studyQuestions(volumes[n].questions, examCounts[n] || 0, otherExams) }]));
+  }, [examCounts, themes, volumes, otherExams]);
+  // Questões de cada tema no ritmo da pessoa: com mais questões por dia, menos temas precisam de 2 dias.
+  const need = useMemo(() => ({ perDay: questionsPerDay, pool: Object.fromEntries(themes.map((n) => [n, planVolumes[n]?.questions || 0])) }), [themes, planVolumes, questionsPerDay]);
+  const auto = useMemo(() => autoDays(themes, volumes, kn, totalDays, locked, examCounts, need), [themes, volumes, kn, totalDays, locked, examCounts, need]);
   // Ajuste manual vale enquanto couber nos dias dos temas (total menos a reserva travada).
   const days = useMemo(() => {
     if (!daysEdit) return auto;
@@ -224,11 +236,6 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
   // Dias que a pessoa tirou de um tema e ainda não deu a outro: vão para a revisão geral, junto com a reserva travada.
   const free = totalDays - locked - used;
   const reviewTotal = locked + free;
-  // Questões por dia: as da prova escolhida (mais uma parte de outras provas, se a pessoa quiser); os dias de cada tema seguem o conteúdo todo.
-  const planVolumes = useMemo(() => {
-    if (!examCounts) return volumes;
-    return Object.fromEntries(themes.map((n) => [n, { ...volumes[n], questions: studyQuestions(volumes[n].questions, examCounts[n] || 0, otherExams) }]));
-  }, [examCounts, themes, volumes, otherExams]);
   const plan = useMemo(() => buildPlan({ order, days, studyDays, volumes: planVolumes, maxPerDay: questionsPerDay, maxFlashPerDay: flashcardsOn ? flashcardsPerDay : 0 }), [order, days, studyDays, planVolumes, questionsPerDay, flashcardsOn, flashcardsPerDay]);
 
   const daysToExam = isDateStr(examDate) ? diffDays(today, examDate) : null;
@@ -315,7 +322,7 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
       } catch {
         throw new Error("Não foi possível conferir o que você já respondeu. Tente de novo.");
       }
-      const rows = allQuestions.filter((q) => q.tema === tema).map((q) => ({ id: q.id, instituicao: q.instituicao }));
+      const rows = allQuestions.filter((q) => studyTheme(q.tema) === tema).map((q) => ({ id: q.id, instituicao: q.instituicao }));
       const ordered = pickDayQuestions({ rows, exams: activeExams, withOthers: otherExams, answered, wrong, n, reviewDay: info.kind === "revisao-tema" });
       const good = [];
       let at = 0;
@@ -344,7 +351,9 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
           // sem os flashcards agora: o dia segue só com as questões
         }
       }
-      if (!good.length && !flashCards.length) throw new Error(ordered.length ? `Não há questões de ${tema} para fazer agora.` : `Você já acertou todas as questões de ${tema}.`);
+      if (!good.length && !flashCards.length) {
+        throw new Error(!rows.length ? `${tema} não tem questões no banco.` : ordered.length ? `Não há questões de ${tema} para fazer agora.` : `Você já acertou todas as questões de ${tema}.`);
+      }
       await onStartStudy(good.slice(0, n), { tema, day, flashCards });
     } catch (e) {
       setStudyMsg(e?.message || "Não foi possível montar as questões. Tente de novo.");
@@ -359,7 +368,10 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
     setTestMsg("");
     try {
       const byTheme = {};
-      for (const q of allQuestions) if (q.tema) (byTheme[q.tema] ||= []).push(q.id);
+      for (const q of allQuestions) {
+        const n = studyTheme(q.tema);
+        if (n) (byTheme[n] ||= []).push(q.id);
+      }
       const bankCounts = Object.fromEntries(themes.map((n) => [n, byTheme[n]?.length || 0]));
       const counts = testAllocation(themes, bankCounts, examCounts, testSize);
       const wanted = themes.filter((n) => counts[n] > 0);
@@ -657,7 +669,10 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
                     type="button"
                     role="radio"
                     aria-checked={on}
-                    onClick={() => setOtherExams(v)}
+                    onClick={() => {
+                      setOtherExams(v);
+                      setDaysEdit(null);
+                    }}
                     style={{
                       flex: 1,
                       minHeight: 42,
@@ -808,7 +823,10 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
           max={QUESTIONS_PER_DAY.max}
           step={QUESTIONS_PER_DAY.step}
           value={questionsPerDay}
-          onChange={(e) => setQuestionsPerDay(Number(e.target.value))}
+          onChange={(e) => {
+            setQuestionsPerDay(Number(e.target.value));
+            setDaysEdit(null);
+          }}
           aria-valuetext={plural(questionsPerDay, "questão por dia", "questões por dia")}
           className="cron-range"
           style={{ "--pct": `${((questionsPerDay - QUESTIONS_PER_DAY.min) / (QUESTIONS_PER_DAY.max - QUESTIONS_PER_DAY.min)) * 100}%`, "--fill": t.primary, "--track": t.border, "--ring": t.surface }}
@@ -882,10 +900,10 @@ export function ScheduleScreen({ supabase, userId, allQuestions, onBack, onStart
         )}
       </div>
 
-      {examOk && totalDays > 0 && totalDays < themes.length * MIN_DAYS_PER_THEME && (
+      {examOk && totalDays > 0 && totalDays - locked < minDaysRequired(themes, need.pool, need.perDay) && (
         <div style={{ display: "flex", gap: 8, marginTop: 12, fontSize: 12.5, color: t.amber, lineHeight: 1.45 }}>
           <TriangleAlert size={16} style={{ flexShrink: 0, marginTop: 1 }} />
-          <span>Poucos dias para {themes.length} temas: alguns ficam com 1 dia ou menos. Estudar mais dias por semana ou deixar a prova mais longe ajuda.</span>
+          <span>Poucos dias para {themes.length} temas: alguns ficam com 1 dia ou menos. Estudar mais dias por semana ou mais questões por dia ajuda.</span>
         </div>
       )}
     </>

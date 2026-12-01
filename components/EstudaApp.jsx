@@ -19,7 +19,7 @@ import { ChallengesScreen } from "@/components/screens/ChallengesScreen";
 import { RankingScreen } from "@/components/screens/RankingScreen";
 import { StatsScreen } from "@/components/screens/StatsScreen";
 import { ScheduleScreen } from "@/components/screens/ScheduleScreen";
-import { testResultByTheme } from "@/lib/schedule";
+import { studyTheme, testResultByTheme } from "@/lib/schedule";
 import { PaywallScreen } from "@/components/screens/PaywallScreen";
 import { AdminStatsScreen } from "@/components/screens/AdminStatsScreen";
 import { CouponOffer } from "@/components/screens/CouponOffer";
@@ -969,7 +969,7 @@ export function EstudaApp({ userId, userEmail, access, paymentReturn, openPlans 
     }
     if (scheduleTest) {
       // Prova teste: guarda o resultado por tema para o Cronograma preencher o conhecimento ao reabrir.
-      const temaOf = Object.fromEntries(allQuestions.map((q) => [q.id, q.tema]));
+      const temaOf = Object.fromEntries(allQuestions.map((q) => [q.id, studyTheme(q.tema) || q.tema]));
       setScheduleTestResult({ byTheme: testResultByTheme(scheduleTest.ids, temaOf, session.answers), size: scheduleTest.ids.length });
     }
     // Sessão concluída não fica em "Sessões antigas": o registro é apagado ao finalizar.
