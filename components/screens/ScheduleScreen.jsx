@@ -1434,6 +1434,36 @@ function ExamSelect({ label, value, placeholder, plain, options, onChange }) {
   );
 }
 
+// Botão largo no estilo "ghost", com o texto quebrando em duas linhas se precisar (nomes de tema longos).
+function WideButton({ children, onClick, disabled }) {
+  const t = useT();
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      style={{
+        width: "100%",
+        fontFamily: "inherit",
+        fontWeight: 600,
+        fontSize: 15,
+        lineHeight: 1.3,
+        padding: "12px 16px",
+        borderRadius: 12,
+        background: "transparent",
+        color: t.text,
+        border: `1.5px solid ${t.border}`,
+        cursor: disabled ? "default" : "pointer",
+        opacity: disabled ? 0.6 : 1,
+        textAlign: "center",
+        whiteSpace: "normal",
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
 function StepButton({ children, onClick, disabled, label }) {
   const t = useT();
   return (
@@ -1504,6 +1534,8 @@ function PlanCalendar({ plan, colorOf, today, startDate, examDate, weekdays, onS
   const nextTodo = (d) => sortedDays.find((x) => x > d && map[x].kind !== "revisao" && !studyDone[x]) || null;
   // Tema com todos os dias de conteúdo feitos (o previsto para ele está completo): sobram só os dias até a revisão, para fazer extras.
   const themeComplete = (block) => block.kind === "tema" && block.contentDays > 0 && block.dates.slice(0, block.contentDays).every((d) => studyDone[d]);
+  // O último tema já todo feito cujo período ainda não acabou (a pessoa está adiantada): é dele que se oferecem extras nos dias de folga.
+  const aheadBlock = plan.filter((b) => b.kind === "tema" && !b.frozen && b.end >= today && themeComplete(b)).pop() || null;
   const inMonth = cells.filter(Boolean);
   const shown = selected && inMonth.includes(selected) ? selected : inMonth.includes(today) ? today : inMonth.find((d) => map[d]) || inMonth[0];
   const info = map[shown];
@@ -1622,17 +1654,17 @@ function PlanCalendar({ plan, colorOf, today, startDate, examDate, weekdays, onS
                     {/* Todos os dias de conteúdo do tema já foram feitos: nos dias que restam (de hoje em diante) dá para fazer mais, como extra. */}
                     {info.kind === "tema" && shown >= today && themeComplete(info.block) && (
                       <div style={{ marginTop: 10 }}>
-                        <PrimaryButton full variant="ghost" disabled={studyBusy} onClick={() => onStudy(info, shown)}>
+                        <WideButton disabled={studyBusy} onClick={() => onStudy(info, shown)}>
                           {studyBusy ? "Montando…" : flashcardsOn ? "Fazer questões e flashcards extras" : "Fazer questões extras"}
-                        </PrimaryButton>
+                        </WideButton>
                       </div>
                     )}
                     {nextTodo(shown) && (
                       <div style={{ marginTop: 10 }}>
                         <div style={{ fontSize: 13, color: t.textMuted, marginBottom: 6 }}>Quer adiantar o próximo dia?</div>
-                        <PrimaryButton full variant="ghost" disabled={studyBusy} onClick={() => onStudy(map[nextTodo(shown)], nextTodo(shown))}>
+                        <WideButton disabled={studyBusy} onClick={() => onStudy(map[nextTodo(shown)], nextTodo(shown))}>
                           {studyBusy ? "Montando…" : `Adiantar ${map[nextTodo(shown)].tema} (${formatDayWeek(nextTodo(shown)).replace(/ \d{4}$/, "")})`}
-                        </PrimaryButton>
+                        </WideButton>
                       </div>
                     )}
                   </>
@@ -1662,14 +1694,29 @@ function PlanCalendar({ plan, colorOf, today, startDate, examDate, weekdays, onS
                       ? "Dia sem estudo, mas você pode adiantar os próximos dias!"
                       : "Dia sem estudo."}
             </div>
-            {/* Dia de folga de hoje em diante: o próximo dia de estudo ainda não feito pode ser adiantado daqui. */}
-            {onStudy && shown >= today && shown >= startDate && shown < examDate && nextTodo(shown) && (
-              <div style={{ marginTop: 10 }}>
-                <PrimaryButton full variant="ghost" disabled={studyBusy} onClick={() => onStudy(map[nextTodo(shown)], nextTodo(shown))}>
-                  {studyBusy ? "Montando…" : `Adiantar ${map[nextTodo(shown)].tema} (${formatDayWeek(nextTodo(shown)).replace(/ \d{4}$/, "")})`}
-                </PrimaryButton>
+            {/* Dia de folga de hoje em diante: dá para adiantar o próximo dia de estudo ou, se um tema já foi todo feito (adiantado), fazer extras dele. */}
+            {onStudy && shown >= today && shown >= startDate && shown < examDate && (
+              <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+                {resume && resume.day === shown ? (
+                  <PrimaryButton full onClick={onContinue}>
+                    Continuar ({resume.answered} de {resume.total})
+                  </PrimaryButton>
+                ) : (
+                  <>
+                    {nextTodo(shown) && (
+                      <WideButton disabled={studyBusy} onClick={() => onStudy(map[nextTodo(shown)], nextTodo(shown))}>
+                        {studyBusy ? "Montando…" : `Adiantar ${map[nextTodo(shown)].tema} (${formatDayWeek(nextTodo(shown)).replace(/ \d{4}$/, "")})`}
+                      </WideButton>
+                    )}
+                    {aheadBlock && (
+                      <WideButton disabled={studyBusy} onClick={() => onStudy({ tema: aheadBlock.tema, kind: "tema", block: aheadBlock }, shown)}>
+                        {studyBusy ? "Montando…" : `${flashcardsOn ? "Fazer questões e flashcards extras" : "Fazer questões extras"} de ${aheadBlock.tema}`}
+                      </WideButton>
+                    )}
+                  </>
+                )}
                 {studyMsg && (
-                  <div role="alert" style={{ fontSize: 12.5, color: t.textMuted, marginTop: 8, lineHeight: 1.45 }}>
+                  <div role="alert" style={{ fontSize: 12.5, color: t.textMuted, lineHeight: 1.45 }}>
                     {studyMsg}
                   </div>
                 )}
